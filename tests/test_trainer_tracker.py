@@ -7,15 +7,43 @@ import pytest
 import torch
 from transformers import (
     GPT2Config, GPT2LMHeadModel, Trainer, TrainerControl, TrainerState,
-    TrainingArguments,
+    TrainingArguments, get_scheduler,
 )
 from transformers.trainer_callback import PrinterCallback
 from transformers.trainer_utils import EvalLoopOutput
 
 from gleefultransformer import GleefulTrainArgs
 from gleefultransformer._core.gleeful_tracker.trainer_callback import GleefulTrackerCallback
-from gleefultransformer._core.trainer import GleefulTrainer
+from gleefultransformer._core.trainer import GleefulTrainer, make_training_arguments
 from gleefultransformer._core.utils.train.get_tok_data import TokenizedDataset
+
+
+@pytest.mark.parametrize("resume_legacy", [False, True], ids=["fresh", "legacy-checkpoint"])
+def test_constant_learning_rate(tmp_path, resume_legacy):
+    args = GleefulTrainArgs(out_dir=str(tmp_path), lr=2e-4, lr_sched="constant")
+    training_args = make_training_arguments(args, "fp32", has_eval=False, use_cpu=True)
+    model = torch.nn.Linear(1, 1)
+    trainer = GleefulTrainer(model=model, args=training_args, gleeful_args=args)
+    trainer.create_optimizer_and_scheduler(num_training_steps=10)
+
+    if resume_legacy:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+        scheduler = get_scheduler("linear", optimizer, num_warmup_steps=0, num_training_steps=10)
+        for _ in range(3):
+            optimizer.step()
+            scheduler.step()
+        assert optimizer.param_groups[0]["lr"] < args.lr
+        torch.save(optimizer.state_dict(), tmp_path / "optimizer.pt")
+        torch.save(scheduler.state_dict(), tmp_path / "scheduler.pt")
+        trainer._load_optimizer_and_scheduler(str(tmp_path))
+
+    assert trainer.lr_scheduler.last_epoch == (3 if resume_legacy else 0)
+    for _ in range(7 if resume_legacy else 10):
+        assert trainer.optimizer.param_groups[0]["lr"] == args.lr
+        assert trainer.lr_scheduler.get_last_lr() == [args.lr]
+        trainer.optimizer.step()
+        trainer.lr_scheduler.step()
+    assert trainer.lr_scheduler.get_last_lr() == [args.lr]
 
 
 def test_final_best_checkpoint_has_matching_gleeful_tracker_report(tmp_path):

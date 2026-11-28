@@ -43,6 +43,7 @@ def make_training_arguments(args, precision, *, has_eval, use_cpu):
         output_dir=args.out_dir,
         num_train_epochs=args.epochs,
         learning_rate=args.lr,
+        lr_scheduler_type="constant" if args.lr_sched == "constant" else "linear",
         optim="adamw_torch" if args.optim == "adamw" else "sgd",
         weight_decay=0.05 if args.optim == "adamw" else 1e-4,
         per_device_train_batch_size=args.bs,
@@ -185,6 +186,17 @@ class GleefulTrainer(Trainer):
             )
             self._created_lr_scheduler = True
         return super().create_scheduler(num_training_steps, optimizer)
+
+    def _load_optimizer_and_scheduler(self, checkpoint):
+        super()._load_optimizer_and_scheduler(checkpoint)
+        if checkpoint is not None and self.args.lr_scheduler_type == "constant":
+            # Older Trainer checkpoints saved a decayed rate for constant runs.
+            rates = self.lr_scheduler.base_lrs
+            for group, rate in zip(self.optimizer.param_groups, rates):
+                group["lr"] = rate
+            state = self.lr_scheduler.state_dict()
+            state["_last_lr"] = list(rates)
+            self.lr_scheduler.load_state_dict(state)
 
     def get_batch_samples(self, epoch_iterator, num_batches, device):
         batches, num_items = super().get_batch_samples(epoch_iterator, num_batches, device)
