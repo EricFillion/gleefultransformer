@@ -25,7 +25,7 @@ def generate_gen_kwargs(
     attention_mask,
     streamer: TextIteratorStreamer,
     args: CHATCallArgs,
-    eos_token_id: int,
+    eos_token_id: int | list[int],
     pad_token_id: int,
     context_limit: int | None = None,
 ) -> dict:

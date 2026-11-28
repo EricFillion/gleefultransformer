@@ -13,11 +13,12 @@ def get_pad_eos(tokenizer: PreTrainedTokenizer, model: PreTrainedModel):
             "Tokenizer doesn't have a pad_token_id or eos_token_id token"
         )
 
-    if model.config.eos_token_id is not None:
+    eos_id = getattr(model.generation_config, "eos_token_id", None)
+    if eos_id is None:
         eos_id = model.config.eos_token_id
-    elif tokenizer.eos_token_id is not None:
+    if eos_id is None:
         eos_id = tokenizer.eos_token_id
-    else:
+    if eos_id is None:
         raise GleefulInferenceError(
             "The model and the tokenizer don't define an eos_token_id"
         )

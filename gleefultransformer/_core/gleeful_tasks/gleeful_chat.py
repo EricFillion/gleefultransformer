@@ -172,9 +172,24 @@ class GleefulChat:
             return_tensors="pt",
         )
         chat_template = self.tokenizer.get_chat_template()
-        parser = get_response_parser(self.tokenizer, chat_template, inputs["input_ids"][0])
-        inputs = inputs.to(self.model.device)
+        prompt_ids = inputs["input_ids"][0]
+        parser = get_response_parser(self.tokenizer, chat_template, prompt_ids)
         protocol = stream_protocol(chat_template) if parser is None else None
+        prefix = ""
+        if protocol is not None:
+            decode_options = dict(skip_special_tokens=False, clean_up_tokenization_spaces=False)
+            prefix = self.tokenizer.decode(prompt_ids, **decode_options)
+            if protocol == "thinking" and "add_generation_prompt" in chat_template:
+                before, opening, _ = prefix.rpartition("<think>")
+                if opening:
+                    history_ids = self.tokenizer.apply_chat_template(
+                        messages, tokenize=True, add_generation_prompt=False, return_dict=False
+                    )
+                    history = self.tokenizer.decode(history_ids, **decode_options)
+                    # An opener already present in the conversation does not start this reply.
+                    if history.startswith(before + opening):
+                        prefix = ""
+        inputs = inputs.to(self.model.device)
         streamer = TextIteratorStreamer(
             self.tokenizer,
             skip_prompt=True,
@@ -195,7 +210,9 @@ class GleefulChat:
         generator.start()
         try:
             if parser is None:
-                yield from stream_events(streamer, protocol, self.tokenizer.all_special_tokens)
+                yield from stream_events(
+                    streamer, protocol, self.tokenizer.all_special_tokens, prefix=prefix
+                )
             else:
                 yield from parsed_stream_events(streamer, parser)
         finally:

@@ -1,9 +1,11 @@
 import re
 from collections.abc import Iterable, Iterator
+from itertools import chain
 
 from gleefultransformer._core.gleeful_tasks.chat_stream_handlers.args import CHATStreamResult
 
-_HARMONY_MARKERS = ("<|start|>", "<|end|>", "<|channel|>", "<|message|>", "<|return|>")
+_HARMONY_BOUNDARIES = {"<|start|>", "<|end|>", "<|return|>", "<|call|>", "<|endoftext|>"}
+_HARMONY_MARKERS = _HARMONY_BOUNDARIES | {"<|channel|>", "<|message|>"}
 _THINK_MARKERS = ("<think>", "</think>")
 _COHERE_RESPONSE_TEMPLATE = {
     "start_anchor": "<|CHATBOT_TOKEN|>",
@@ -50,7 +52,7 @@ def parsed_stream_events(chunks: Iterable[str], parser) -> Iterator[CHATStreamRe
 def stream_protocol(template: str) -> str | None:
     if "<|channel|>" in template and "<|message|>" in template:
         return "harmony"
-    if all(marker in template for marker in _THINK_MARKERS):
+    if any(marker in template for marker in _THINK_MARKERS):
         return "thinking"
     return None
 
@@ -86,7 +88,7 @@ def _split_markers(chunks: Iterable[str], markers: set[str]) -> Iterator[str]:
 
 
 def stream_events(
-    chunks: Iterable[str], protocol: str | None, special_tokens: Iterable[str]
+    chunks: Iterable[str], protocol: str | None, special_tokens: Iterable[str], *, prefix: str = ""
 ) -> Iterator[CHATStreamResult]:
     if protocol is None:
         for chunk in chunks:
@@ -96,10 +98,12 @@ def stream_events(
 
     special_tokens = {token for token in special_tokens if token}
     if protocol == "harmony":
-        yield from _harmony_events(_split_markers(chunks, special_tokens | set(_HARMONY_MARKERS)))
+        yield from _harmony_events(chunks, special_tokens, prefix)
         return
 
-    thinking = False
+    thinking = prefix.rfind("<think>") > prefix.rfind("</think>")
+    if thinking:
+        yield CHATStreamResult(text="", marker="think_start")
     for piece in _split_markers(chunks, special_tokens | set(_THINK_MARKERS)):
         if piece in _THINK_MARKERS:
             thinking = piece == "<think>"
@@ -111,30 +115,49 @@ def stream_events(
         yield CHATStreamResult(text=piece, marker=marker)
 
 
-def _harmony_events(pieces: Iterable[str]) -> Iterator[CHATStreamResult]:
+def _harmony_events(
+    chunks: Iterable[str], special_tokens: set[str], prefix: str
+) -> Iterator[CHATStreamResult]:
+    markers = special_tokens | _HARMONY_MARKERS
+    current_turn = prefix.rpartition("<|start|>")[2]
+    pieces = chain(_split_markers((current_turn,), markers), (None,), _split_markers(chunks, markers))
+    reading_prefix = True
     channel = ""
     reading_channel = False
     channel_parts: list[str] = []
     for piece in pieces:
+        if piece is None:
+            reading_prefix = False
+            if channel == "analysis":
+                yield CHATStreamResult(text="", marker="think_start")
+            continue
+
         if piece == "<|channel|>":
             reading_channel = True
             channel_parts.clear()
-            yield CHATStreamResult(text=piece, marker="special")
+            marker = "special"
         elif piece == "<|message|>":
             if reading_channel:
-                channel = "".join(channel_parts).strip().partition(" ")[0]
+                header = "".join(channel_parts).split(maxsplit=1)
+                channel = header[0] if header else ""
                 reading_channel = False
-                marker = "think_start" if channel == "analysis" else "special"
-                yield CHATStreamResult(text=channel, marker=marker)
-            yield CHATStreamResult(text=piece, marker="special")
-        elif piece in {"<|end|>", "<|return|>", "<|start|>"}:
+                if not reading_prefix:
+                    yield CHATStreamResult(text=channel, marker="think_start" if channel == "analysis" else "special")
+            marker = "special"
+        elif piece in _HARMONY_BOUNDARIES:
             marker = "think_end" if channel == "analysis" else "special"
             channel = ""
             reading_channel = False
-            yield CHATStreamResult(text=piece, marker=marker)
+        elif piece in special_tokens:
+            marker = "special"
         elif reading_channel:
             channel_parts.append(piece)
+            continue
         elif channel == "analysis":
-            yield CHATStreamResult(text=piece, marker="thinking")
+            marker = "thinking"
         elif channel == "final":
-            yield CHATStreamResult(text=piece, marker="text")
+            marker = "text"
+        else:
+            continue
+        if not reading_prefix:
+            yield CHATStreamResult(text=piece, marker=marker)
