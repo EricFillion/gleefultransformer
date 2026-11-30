@@ -37,6 +37,7 @@ from gleefultransformer._core.gleeful_tasks.chat_stream_handlers import (
     parsed_stream_events,
     stream_events,
     stream_protocol,
+    thinking_stream_prefix,
 )
 from gleefultransformer._core.gleeful_tasks.misc import generate_gen_kwargs, get_pad_eos
 from gleefultransformer._core.gleeful_tasks.misc.call_utils import GenerationThread, format_messages
@@ -136,9 +137,13 @@ class GleefulChat:
         args = args if args is not None else CHATCallArgs()
         messages = format_messages(text)
         if self.gleeful_search is not None:
-            query = messages[-1].get("content")
+            query_index = next((
+                index for index in range(len(messages) - 1, -1, -1)
+                if messages[index]["role"] == "user"
+            ), None)
+            query = messages[query_index].get("content") if query_index is not None else None
             if not isinstance(query, str):
-                raise GleefulInputError("Search requires a text message as the query.")
+                raise GleefulInputError("Search requires a user message with text as the query.")
             yield CHATStreamResult(text="", marker="search", payload={"query": query})
             passages = []
             for result in self.gleeful_search(query, args=args.search_args) or ():
@@ -155,8 +160,8 @@ class GleefulChat:
 
             if passages:
                 context = "\n\n".join(passages)
-                messages[-1] = {
-                    **messages[-1],
+                messages[query_index] = {
+                    **messages[query_index],
                     "content": (
                         f"Based on the search query: '{query}'. "
                         f"The following data may be relevant: ' {context} '\n\n{query}"
@@ -177,19 +182,11 @@ class GleefulChat:
         protocol = stream_protocol(chat_template) if parser is None else None
         prefix = ""
         if protocol is not None:
-            decode_options = dict(skip_special_tokens=False, clean_up_tokenization_spaces=False)
-            prefix = self.tokenizer.decode(prompt_ids, **decode_options)
-            if protocol == "thinking" and "add_generation_prompt" in chat_template:
-                before, opening, _ = prefix.rpartition("<think>")
-                if opening:
-                    history_ids = self.tokenizer.apply_chat_template(
-                        messages, tokenize=True, add_generation_prompt=False, return_dict=False
-                    )
-                    history = self.tokenizer.decode(history_ids, **decode_options)
-                    # An opener already present in the conversation does not start this reply.
-                    if history.startswith(before + opening):
-                        prefix = ""
-        inputs = inputs.to(self.model.device)
+            prefix = self.tokenizer.decode(prompt_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+            if protocol == "thinking":
+                prefix = thinking_stream_prefix(self.tokenizer, chat_template, messages, prefix)
+        if self.model.device.type != "meta":
+            inputs = inputs.to(self.model.device)
         streamer = TextIteratorStreamer(
             self.tokenizer,
             skip_prompt=True,
@@ -248,10 +245,7 @@ class GleefulChat:
         )
 
     def _move_model_to_device(self):
-        if not (
-            getattr(self.model, "is_loaded_in_4bit", False)
-            and getattr(self.model, "hf_device_map", None)
-        ):
+        if not (getattr(self.model, "hf_device_map", None) or getattr(self.model, "_hf_hook", None)):
             self.model.to(self.device)
 
     @staticmethod

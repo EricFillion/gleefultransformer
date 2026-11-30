@@ -1,3 +1,4 @@
+import json
 import re
 from collections.abc import Iterable, Iterator
 from itertools import chain
@@ -37,15 +38,25 @@ def parsed_stream_events(chunks: Iterable[str], parser) -> Iterator[CHATStreamRe
         _, final_events = parser.finalize()
         yield from final_events
 
+    display_markers = {"content": "text", "reasoning_content": "thinking"}
+    buffered_fields = set()
     for event in events():
         field = event["field"]
+        if field not in display_markers:
+            continue
         kind = event["type"]
-        if kind == "region_chunk" and not event["dirty"]:
-            if field == "content":
-                yield CHATStreamResult(text=event["text"], marker="text")
-            elif field == "reasoning_content":
-                yield CHATStreamResult(text=event["text"], marker="thinking")
-        elif field == "reasoning_content" and kind in {"region_open", "region_close"}:
+        if kind == "region_chunk":
+            if event["dirty"]:
+                buffered_fields.add(field)
+            else:
+                yield CHATStreamResult(text=event["text"], marker=display_markers[field])
+        if kind == "region_close" and field in buffered_fields:
+            buffered_fields.remove(field)
+            value = event["value"]
+            if value is not None:
+                text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                yield CHATStreamResult(text=text, marker=display_markers[field])
+        if field == "reasoning_content" and kind in {"region_open", "region_close"}:
             yield CHATStreamResult(text="", marker="think_start" if kind == "region_open" else "think_end")
 
 
@@ -57,19 +68,52 @@ def stream_protocol(template: str) -> str | None:
     return None
 
 
-def _split_markers(chunks: Iterable[str], markers: set[str]) -> Iterator[str]:
+def thinking_stream_prefix(tokenizer, template, messages, prefix):
+    opening_tag, closing_tag = _THINK_MARKERS
+    before, opening, after = prefix.rpartition(opening_tag)
+    if not opening or closing_tag in after:
+        return prefix
+
+    # Render a comparison prompt to distinguish template delimiters from quoted content.
+    comparison_messages = [
+        {**message, "content": message["content"].replace(opening_tag, "&lt;think>")}
+        if isinstance(message.get("content"), str) and opening_tag in message["content"]
+        else message
+        for message in messages
+    ]
+    has_quoted_tag = comparison_messages != messages
+    if not has_quoted_tag and "add_generation_prompt" not in template:
+        return prefix
+
+    comparison_ids = tokenizer.apply_chat_template(
+        comparison_messages, tokenize=True, add_generation_prompt=has_quoted_tag, return_dict=False
+    )
+    comparison = tokenizer.decode(comparison_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+    if has_quoted_tag:
+        return prefix if comparison.endswith(opening + after) else ""
+    return "" if comparison.startswith(before + opening) else prefix
+
+
+def _split_markers(chunks: Iterable[str | None], markers: set[str]) -> Iterator[str | None]:
     pattern = re.compile("|".join(re.escape(marker) for marker in sorted(markers, key=len, reverse=True)))
     prefixes = {
         marker[:length] for marker in markers for length in range(1, len(marker))
     }
     max_prefix = max(map(len, prefixes), default=0)
     pending = ""
+    pending_prompt_length = 0
     for chunk in chunks:
+        if chunk is None:
+            # Keep any partial marker, but suppress prompt text if it proves to be literal.
+            pending_prompt_length = len(pending)
+            yield None
+            continue
         pending += chunk
         start = 0
         for match in pattern.finditer(pending):
-            if start < match.start():
-                yield pending[start:match.start()]
+            text_start = max(start, pending_prompt_length)
+            if text_start < match.start():
+                yield pending[text_start:match.start()]
             yield match.group()
             start = match.end()
 
@@ -79,12 +123,14 @@ def _split_markers(chunks: Iterable[str], markers: set[str]) -> Iterator[str]:
              if remaining[-length:] in prefixes),
             0,
         )
-        emit_length = len(remaining) - suffix_length
-        if emit_length:
-            yield remaining[:emit_length]
-        pending = remaining[emit_length:]
-    if pending:
-        yield pending
+        emit_end = len(pending) - suffix_length
+        text_start = max(start, pending_prompt_length)
+        if text_start < emit_end:
+            yield pending[text_start:emit_end]
+        pending = pending[emit_end:]
+        pending_prompt_length = max(0, pending_prompt_length - emit_end)
+    if len(pending) > pending_prompt_length:
+        yield pending[pending_prompt_length:]
 
 
 def stream_events(
@@ -102,16 +148,23 @@ def stream_events(
         return
 
     thinking = prefix.rfind("<think>") > prefix.rfind("</think>")
+    answer_started = False
     if thinking:
         yield CHATStreamResult(text="", marker="think_start")
     for piece in _split_markers(chunks, special_tokens | set(_THINK_MARKERS)):
-        if piece in _THINK_MARKERS:
-            thinking = piece == "<think>"
-            marker = "think_start" if thinking else "think_end"
-        elif piece in special_tokens:
+        if piece == "<think>" and not answer_started:
+            thinking = True
+            marker = "think_start"
+        elif piece == "</think>" and thinking:
+            thinking = False
+            answer_started = True
+            marker = "think_end"
+        elif piece in special_tokens and piece not in _THINK_MARKERS:
             marker = "special"
         else:
             marker = "thinking" if thinking else "text"
+            if not thinking and piece.strip():
+                answer_started = True
         yield CHATStreamResult(text=piece, marker=marker)
 
 
@@ -120,7 +173,7 @@ def _harmony_events(
 ) -> Iterator[CHATStreamResult]:
     markers = special_tokens | _HARMONY_MARKERS
     current_turn = prefix.rpartition("<|start|>")[2]
-    pieces = chain(_split_markers((current_turn,), markers), (None,), _split_markers(chunks, markers))
+    pieces = _split_markers(chain((current_turn, None), chunks), markers)
     reading_prefix = True
     channel = ""
     reading_channel = False

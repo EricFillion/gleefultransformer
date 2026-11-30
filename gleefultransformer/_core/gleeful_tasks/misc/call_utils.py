@@ -42,6 +42,7 @@ def generate_gen_kwargs(
         "attention_mask": attention_mask,
         "streamer": streamer,
         "num_beams": 1,
+        "num_return_sequences": 1,
         "min_new_tokens": min(args.min_len, max_new_tokens),
         "max_new_tokens": max_new_tokens,
         "do_sample": do_sample,
