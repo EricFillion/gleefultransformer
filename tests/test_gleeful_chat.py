@@ -7,6 +7,7 @@ from inspect import signature
 
 import pytest
 import torch
+from accelerate import disk_offload
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
@@ -114,6 +115,40 @@ def test_chat_passes_roles_through_to_the_tokenizer(tokenizer, monkeypatch):
     assert seen == [messages]
 
 
+def test_chat_stops_on_additional_generation_config_eos(tokenizer):
+    model = make_chat_model(tokenizer)
+    model.generation_config.eos_token_id = [tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("world")]
+    chat = GleefulChat(model_name=model, tokenizer=tokenizer)
+
+    def force_additional_eos(_module, _args, logits):
+        scores = torch.full_like(logits, -100)
+        scores[..., model.generation_config.eos_token_id[1]] = 100
+        return scores
+
+    with model.lm_head.register_forward_hook(force_additional_eos):
+        assert chat("hello", CHATCallArgs(max_len=3, temp=0)).text.strip() == "world"
+
+
+@pytest.mark.parametrize("temp", [0, 0.8])
+def test_chat_returns_one_sequence_with_a_multi_sequence_checkpoint(tokenizer, temp):
+    model = make_chat_model(tokenizer)
+    model.generation_config.do_sample = True
+    model.generation_config.num_return_sequences = 2
+    chat = GleefulChat(model_name=model, tokenizer=tokenizer)
+
+    assert isinstance(chat("hello", CHATCallArgs(max_len=1, temp=temp)), CHATResult)
+    assert model.generation_config.num_return_sequences == 2
+
+
+def test_chat_generates_with_an_accelerate_disk_offloaded_model(tokenizer, tmp_path):
+    model = make_chat_model(tokenizer)
+    disk_offload(model, tmp_path, execution_device=torch.device("cpu"))
+    chat = GleefulChat(model_name=model, tokenizer=tokenizer)
+
+    assert isinstance(chat("hello", CHATCallArgs(max_len=1, temp=0)), CHATResult)
+    assert model.device.type == "meta"
+
+
 def test_chat_stream_parser_starts_fresh_for_every_reply(tokenizer, monkeypatch):
     tokenizer.backend_tokenizer.add_special_tokens(["<think>", "</think>"])
     tokenizer.chat_template += "{# <think> </think> #}"
@@ -136,6 +171,68 @@ def test_chat_stream_parser_starts_fresh_for_every_reply(tokenizer, monkeypatch)
     assert chat("hello").text == rendered
 
 
+@pytest.mark.parametrize("template_suffix, prompt, generated, expected_reasoning", [
+    ("{% if add_generation_prompt %}<think>\n{% endif %}", "hello", ("world", "</think>", "canada"), "world"),
+    ("<think>hello {# </think> #}", "hello", ("world", "</think>", "canada"), "world"),
+    ("<think></think>", "hello", ("canada",), ""),
+    ("{# </think> #}", "hello", ("<think>", "world", "</think>", "canada"), "world"),
+    ("{% if add_generation_prompt %}hello{% endif %}{# <think> #}", "hello <think> world", ("canada",), ""),
+    ("{# <think> </think> #}", "hello <think> world", ("canada",), ""),
+    ("<think>hello", "hello <think> world", ("world", "</think>", "canada"), "world"),
+])
+def test_fallback_stream_respects_the_thinking_prefix(
+    tokenizer, monkeypatch, template_suffix, prompt, generated, expected_reasoning,
+):
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<think>", "</think>"]})
+    tokenizer.chat_template += template_suffix
+    model = make_chat_model(tokenizer)
+    chat = GleefulChat(model_name=model, tokenizer=tokenizer)
+
+    def generate(*, input_ids, streamer, **kwargs):
+        streamer.put(input_ids.cpu())
+        for token in generated:
+            streamer.put(torch.tensor([tokenizer.convert_tokens_to_ids(token)]))
+        streamer.end()
+
+    monkeypatch.setattr(model, "generate", generate)
+    events = list(chat.stream(prompt))
+    reasoning = "".join(event.text for event in events if event.marker == "thinking")
+    assert reasoning.strip() == expected_reasoning
+    boundaries = [event.marker for event in events if event.marker in {"think_start", "think_end"}]
+    assert boundaries == (["think_start", "think_end"] if expected_reasoning else [])
+    assert chat(prompt).text.strip() == "canada"
+
+
+def test_thinking_stream_preserves_literal_tags_in_the_answer():
+    answer = "Use <think>reason</think> in XML."
+    chunks = ["draft</think>Use <th", "ink>reason</think> in XML."]
+    events = list(stream_events(chunks, "thinking", ("<think>", "</think>"), prefix="<think>"))
+    assert "".join(event.text for event in events if event.marker == "text") == answer
+    assert "".join(event.text for event in events if event.marker == "thinking") == "draft"
+
+
+@pytest.mark.parametrize("json_content, expected_text", [('"canada"', "canada"), ('{"place":"canada"}', '{"place": "canada"}')])
+def test_chat_returns_parsed_json_content(tokenizer, monkeypatch, json_content, expected_text):
+    tokenizer.add_tokens([json_content])
+    tokenizer.add_special_tokens({"additional_special_tokens": ["<assistant>", "<answer>", "</answer>"]})
+    tokenizer.chat_template += "<assistant>"
+    tokenizer.response_template = {
+        "start_anchor": "<assistant>",
+        "fields": {"content": {"open": "<answer>", "close": "</answer>", "content": "json"}},
+    }
+    model = make_chat_model(tokenizer)
+    chat = GleefulChat(model_name=model, tokenizer=tokenizer)
+
+    def generate(*, input_ids, streamer, **kwargs):
+        streamer.put(input_ids.cpu())
+        for token in ("<answer>", json_content, "</answer>"):
+            streamer.put(torch.tensor([tokenizer.convert_tokens_to_ids(token)]))
+        streamer.end()
+
+    monkeypatch.setattr(model, "generate", generate)
+    assert chat("hello").text == expected_text
+
+
 def test_harmony_stream_keeps_reasoning_out_of_the_final_reply():
     chunks = [
         "<|chan", "nel|>analysis<|message|>draft", "<|end|><|start|>assistant",
@@ -144,6 +241,43 @@ def test_harmony_stream_keeps_reasoning_out_of_the_final_reply():
     events = list(stream_events(chunks, "harmony", ()))
     assert "".join(event.text for event in events if event.marker == "thinking") == "draft"
     assert "".join(event.text for event in events if event.marker == "text") == "final reply"
+
+
+@pytest.mark.parametrize("prefix, chunks, expected", [
+    ("<|channel|>final<|mess", ["a", "ge|>answer<|return|>"], "answer"),
+    ("<|channel|>final<|message|>prefill <|mess", ["y answer"], "y answer"),
+])
+def test_harmony_stream_handles_a_partial_delimiter_in_the_prompt(prefix, chunks, expected):
+    events = list(stream_events(chunks, "harmony", (), prefix="<|start|>assistant" + prefix))
+    assert "".join(event.text for event in events if event.marker == "text") == expected
+
+
+def test_harmony_chat_continues_prefilled_final_channel(tokenizer, monkeypatch):
+    tokenizer.add_tokens(["assistant", "final"])
+    tokenizer.add_special_tokens({"additional_special_tokens": [
+        "<|start|>", "<|channel|>", "<|message|>", "<|endoftext|>",
+    ]})
+    tokenizer.chat_template += "<|start|>assistant<|channel|>final<|message|>hello"
+    model = make_chat_model(tokenizer)
+    chat = GleefulChat(model_name=model, tokenizer=tokenizer)
+
+    def generate(*, input_ids, streamer, **kwargs):
+        streamer.put(input_ids.cpu())
+        for token in ("canada", "<|endoftext|>"):
+            streamer.put(torch.tensor([tokenizer.convert_tokens_to_ids(token)]))
+        streamer.end()
+
+    monkeypatch.setattr(model, "generate", generate)
+    assert chat("hello").text.strip() == "canada"
+
+
+def test_harmony_stream_marks_control_tokens_in_the_final_channel():
+    chunks = ["<|channel|>final<|message|>answer<|con", "trol|><|endo", "ftext|>"]
+    events = list(stream_events(chunks, "harmony", ("<|control|>", "<|endoftext|>")))
+    assert "".join(event.text for event in events if event.marker == "text") == "answer"
+    assert [(event.text, event.marker) for event in events[-2:]] == [
+        ("<|control|>", "special"), ("<|endoftext|>", "special"),
+    ]
 
 
 @pytest.mark.parametrize("thinking", [True, False])
@@ -253,6 +387,31 @@ def test_gleeful_chat_passes_search_context_without_mutating_messages(tokenizer)
         event.text for event in streamed if event.marker == "text"
     )
     assert messages == [{"role": "user", "content": "hello world"}]
+
+
+def test_chat_search_uses_the_last_user_message_before_tool_results(tokenizer, monkeypatch):
+    def search(text, args):
+        assert text == "hello world"
+        return [RankerResult(text="hello canada", score=1.0, best_sentence="hello canada", metadata={})]
+
+    chat = GleefulChat(model_name=make_chat_model(tokenizer), tokenizer=tokenizer, gleeful_search=search)
+    messages = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "world"},
+        {"role": "user", "content": "hello world"},
+        {"role": "tool", "content": "canada"},
+    ]
+    render = tokenizer.apply_chat_template
+
+    def check_messages(conversation, **kwargs):
+        assert conversation[:2] == messages[:2]
+        assert "hello canada" in conversation[2]["content"]
+        assert conversation[3] == messages[3]
+        return render(conversation, **kwargs)
+
+    monkeypatch.setattr(tokenizer, "apply_chat_template", check_messages)
+    chat(messages, CHATCallArgs(max_len=1, temp=0))
+    assert messages[2]["content"] == "hello world"
 
 
 @pytest.fixture
