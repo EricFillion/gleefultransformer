@@ -1,0 +1,91 @@
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #ba3045;
+  --md-primary-bg-color: #f6f3f5;
+  --md-accent-fg-color: #ff9dad;
+  --md-accent-fg-color--transparent: rgb(226 96 116 / 14%);
+  --md-default-bg-color: #171417;
+  --md-default-fg-color: #f6f3f5;
+  --md-default-fg-color--light: #d8cfd5;
+  --md-default-fg-color--lighter: #b6a7b1;
+  --md-default-fg-color--lightest: #4a4048;
+  --md-typeset-a-color: #ff9dad;
+  --md-typeset-mark-color: #713144;
+  --md-typeset-table-color: #4a4048;
+  --md-code-bg-color: #262126;
+  --md-code-fg-color: #f6f3f5;
+  --md-code-hl-keyword-color: #ff9dad;
+  --md-code-hl-string-color: #e3b9bd;
+  --md-footer-bg-color--dark: #110f11;
+  --gleeful-signal: #e26074;
+}
+
+.md-header {
+  background: linear-gradient(105deg, #521d2b, #29191f 55%, #110f11);
+  border-block-end: 1px solid var(--gleeful-signal);
+}
+
+.md-header__button.md-logo {
+  display: block;
+  font-size: 0.9rem;
+  font-weight: 650;
+  letter-spacing: -0.035em;
+  white-space: nowrap;
+}
+
+.md-header__button[for="__drawer"] {
+  order: -1;
+}
+
+/* The home link now carries the site name. Keep the scrolling page title. */
+.md-header__title .md-header__topic:first-child {
+  display: none;
+}
+
+.md-header__button.md-logo:is(:hover, :focus-visible),
+.md-typeset a:hover {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+.md-main {
+  background: radial-gradient(ellipse 70rem 23rem at 78% 0, rgb(186 48 69 / 12%), transparent 77%);
+}
+
+.md-typeset h1 {
+  margin-block-end: 0.65em;
+  padding-block-end: 0.4em;
+  border-block-end: 1px solid var(--md-default-fg-color--lightest);
+  color: var(--md-default-fg-color);
+  font-weight: 650;
+  letter-spacing: -0.045em;
+}
+
+.md-typeset pre > code {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-inline-start: 3px solid var(--md-primary-fg-color);
+  border-radius: 0.3rem;
+}
+
+.md-nav--primary .md-nav__link--active {
+  border-inline-start: 2px solid var(--gleeful-signal);
+  padding-inline-start: 0.45rem;
+  font-weight: 650;
+}
+
+/* Material also places its default logo in the mobile navigation drawer. */
+.md-nav--primary .md-nav__title .md-logo {
+  display: none;
+}
+
+@media screen and (max-width: 76.234375em) {
+  .md-nav--primary .md-nav__title[for="__drawer"] {
+    height: auto;
+    padding-block: 0.4rem;
+  }
+}
+
+@media screen and (max-width: 36em) {
+  .md-header__title .md-header__ellipsis {
+    display: none;
+  }
+}
