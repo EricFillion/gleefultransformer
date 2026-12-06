@@ -1,5 +1,4 @@
-from dataclasses import dataclass, field
-from gleefultransformer.gleefulsearch import SearchCallArgs
+from dataclasses import dataclass
 
 from gleefultransformer._core.args import TokArgs
 
@@ -11,9 +10,6 @@ class CHATCallArgs:
     temp: float = 0.8
     top_k: int = 32
     top_p: float = 0.6
-
-    # dataset args
-    search_args: SearchCallArgs = field(default_factory=SearchCallArgs)
 
 
 @dataclass(kw_only=True)

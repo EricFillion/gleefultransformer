@@ -19,7 +19,7 @@ def get_args() -> argparse.Namespace:
     p.add_argument(
         "--context",
         type=str,
-        default="Gleeful Transformer is a Python package for running, streaming, and fine-tuning chat models. It can add passages from a Gleeful Search index to a prompt.",
+        default="Gleeful Transformer is a Python package for running, streaming, and fine-tuning chat models.",
     )
 
     return p.parse_args()

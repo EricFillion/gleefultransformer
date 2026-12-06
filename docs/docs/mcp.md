@@ -141,4 +141,4 @@ Call `gleeful_request_run_stop` with a `run_id` to cancel queued work. For an ac
 
 The MCP server uses local stdio and local registered inputs. Job submission enforces workspace limits for dataset size, optimizer steps, and sequence length. Training and evaluation use one example per batch. A workspace accepts up to 32 queued runs. The configured export size limit controls model publication. Rows over the effective sequence limit are rejected. `gleeful_reply_to_messages` accepts up to 512 requested new tokens and only starts when the workspace worker has no queued or running jobs. Generation also respects the model's remaining context. The server waits up to 30 seconds for a reply.
 
-Use the [Python training guide](chat/train.md) to customize training settings, use LoRA or QLoRA, or resume from a checkpoint. See [Gleeful Search](search/index.md) for retrieval through Python.
+Use the [Python training guide](chat/train.md) to customize training settings, use LoRA or QLoRA, or resume from a checkpoint.
