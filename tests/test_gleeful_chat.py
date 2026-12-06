@@ -28,8 +28,6 @@ from gleefultransformer import (
     GleefulChat,
     GleefulEvalArgs,
     GleefulTrainArgs,
-    RankerResult,
-    SearchCallArgs,
 )
 from gleefultransformer._core.gleeful_tasks import chat_adapters
 from gleefultransformer._core.gleeful_tasks.chat_stream_handlers import stream_events
@@ -357,61 +355,20 @@ def test_trainer_resume_replays_remaining_shard_batches(tmp_path, tokenizer, mon
     )
 
 
-def test_gleeful_chat_passes_search_context_without_mutating_messages(tokenizer):
-    model = GPT2LMHeadModel(GPT2Config(
-        vocab_size=6, n_positions=32, n_layer=1, n_head=1, n_embd=8,
-        bos_token_id=2, eos_token_id=2, pad_token_id=0,
-    ))
-    calls = []
-
-    def search(text, args):
-        calls.append((text, args.limit))
-        return [RankerResult(text="hello canada", score=1.0,
-                             best_sentence="hello canada", metadata={"id": 1})]
-
-    chat = GleefulChat(model_name=model, tokenizer=tokenizer, gleeful_search=search)
+def test_chat_stream_matches_prompt_and_message_replies(tokenizer):
+    chat = GleefulChat(model_name=make_chat_model(tokenizer), tokenizer=tokenizer)
     messages = [{"role": "user", "content": "hello world"}]
-    settings = CHATCallArgs(min_len=64, max_len=64, temp=0,
-                            search_args=SearchCallArgs(limit=2))
+    settings = CHATCallArgs(min_len=1, max_len=1, temp=0)
     streamed = list(chat.stream(messages, args=settings))
     from_messages = chat(messages, args=settings)
     from_prompt = chat("hello world", args=settings)
 
-    assert calls == [("hello world", 2)] * 3
-    assert streamed[0].marker == "search"
-    assert streamed[1].marker == "search_result"
-    assert streamed[1].payload["metadata"] == {"id": 1}
     assert isinstance(from_messages, CHATResult)
     assert isinstance(from_prompt, CHATResult)
     assert from_messages.text == from_prompt.text == "".join(
         event.text for event in streamed if event.marker == "text"
     )
     assert messages == [{"role": "user", "content": "hello world"}]
-
-
-def test_chat_search_uses_the_last_user_message_before_tool_results(tokenizer, monkeypatch):
-    def search(text, args):
-        assert text == "hello world"
-        return [RankerResult(text="hello canada", score=1.0, best_sentence="hello canada", metadata={})]
-
-    chat = GleefulChat(model_name=make_chat_model(tokenizer), tokenizer=tokenizer, gleeful_search=search)
-    messages = [
-        {"role": "user", "content": "hello"},
-        {"role": "assistant", "content": "world"},
-        {"role": "user", "content": "hello world"},
-        {"role": "tool", "content": "canada"},
-    ]
-    render = tokenizer.apply_chat_template
-
-    def check_messages(conversation, **kwargs):
-        assert conversation[:2] == messages[:2]
-        assert "hello canada" in conversation[2]["content"]
-        assert conversation[3] == messages[3]
-        return render(conversation, **kwargs)
-
-    monkeypatch.setattr(tokenizer, "apply_chat_template", check_messages)
-    chat(messages, CHATCallArgs(max_len=1, temp=0))
-    assert messages[2]["content"] == "hello world"
 
 
 @pytest.fixture

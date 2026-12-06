@@ -7,8 +7,6 @@ checkpoint-*/
 wandb/
 tensorboard/
 events.out.tfevents.*
-/gleeful_search/
-/examples/**/gleeful_search/
 
 # Downloaded and generated example data
 /examples/**/data/*

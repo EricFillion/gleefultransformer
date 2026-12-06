@@ -3,7 +3,6 @@
 - Run training and evaluation jobs from your AI assistant via MCP.
 - Fine-tune models with LoRA, QLoRA, or full-parameter training.
 - Pretrain models across multiple GPUs with FSDP2.
-- Build retrieval-augmented generation (RAG) workflows with Gleeful Search, a custom vector search engine.
 
 ## Install
 
@@ -93,42 +92,3 @@ torchrun --standalone --nproc-per-node=2 train.py --fsdp_config fsdp2.json --pre
 ```
 
 The consolidated model is saved to `outputs/fsdp2` in the example directory. If NCCL stalls at startup on Runpod, retry with `NCCL_P2P_DISABLE=1` before `torchrun`. [Full example and troubleshooting](https://github.com/EricFillion/gleefultransformer/tree/main/examples/pretraining/chat/common_corpus)
-
-## RAG
-
-Install Gleeful Transformer with the `search` extra to enable RAG.
-
-```sh
-python -m pip install 'gleefultransformer[search]'
-```
-
-Create a sample passage in your working directory.
-
-```sh
-mkdir -p outputs
-cat > outputs/passages.jsonl <<'JSONL'
-{"text":"Titan is the largest moon orbiting Saturn.","metadata":{"source":"moon-guide"}}
-JSONL
-```
-
-```python
-from gleefultransformer import (
-    CHATCallArgs,
-    GleefulChat,
-    GleefulSearch,
-    SearchCallArgs,
-    SearchTrainArgs,
-)
-
-search = GleefulSearch()
-search.train("outputs/passages.jsonl", args=SearchTrainArgs(out_dir="outputs/my-index"))
-
-chat = GleefulChat(
-    model_name="HuggingFaceTB/SmolLM2-360M-Instruct",
-    gleeful_search=GleefulSearch(data_name="outputs/my-index"),
-)
-args = CHATCallArgs(max_len=96, search_args=SearchCallArgs(limit=1))
-print(chat("What is Saturn's largest moon?", args=args).text)
-```
-
-`search_result` stream events include the retrieved text and its metadata. [RAG guide](https://ericfillion.github.io/gleefultransformer/search/) · [RAG example](https://github.com/EricFillion/gleefultransformer/tree/main/examples/search/hello_world)

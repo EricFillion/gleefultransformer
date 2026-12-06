@@ -30,7 +30,7 @@ for event in chat.stream(messages, args=args):
 print()
 ```
 
-Pass a `GleefulSearch` instance as `gleeful_search` to add retrieved passages to the prompt. See [Gleeful Search](../search/index.md#chat-with-search) for an example with source metadata and [Inference Arguments](../call-args.md) for sampling options.
+See [Inference Arguments](../call-args.md) for sampling options.
 
 ## Cohere North Mini Code
 

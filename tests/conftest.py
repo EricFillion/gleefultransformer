@@ -3,7 +3,7 @@ from pathlib import Path
 import pytest
 
 from gleefultransformer import GleefulChat, GleefulEvalArgs, GleefulTrainArgs
-from tests.get_test_models import CHAT_MODEL_PATH, CROSS_ENCODER_PATH, EMBEDDING_MODEL_PATH
+from tests.get_test_models import CHAT_MODEL_PATH
 
 
 def require_checkpoint(path):
@@ -15,13 +15,6 @@ def require_checkpoint(path):
 def chat_checkpoint():
     require_checkpoint(CHAT_MODEL_PATH)
     return CHAT_MODEL_PATH
-
-
-@pytest.fixture(scope="session")
-def search_checkpoints():
-    pytest.importorskip("sentence_transformers")
-    require_checkpoint(EMBEDDING_MODEL_PATH)
-    require_checkpoint(CROSS_ENCODER_PATH)
 
 
 @pytest.fixture(scope="module")

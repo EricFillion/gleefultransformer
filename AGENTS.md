@@ -3,7 +3,7 @@
 ## Repository layout
 
 - `gleefultransformer/` contains the Python package. Keep the public imports in `gleefultransformer/__init__.py` working when changing internal modules.
-- `gleefultransformer/_core/` contains chat inference and training. `gleefultransformer/gleefulsearch/` contains retrieval and ranking.
+- `gleefultransformer/_core/` contains chat inference and training.
 - `gleefultransformer/mcp/` contains the stdio server, workspace registry, run store, and worker. The worker handles model execution.
 - `docs/docs/` contains the MkDocs guides. Run example scripts from their own directories so their relative paths resolve.
 
@@ -22,7 +22,7 @@ For MCP changes, run the focused tests after installing the test extra. The stdi
 python -m pytest tests/mcp
 ```
 
-For tests that use downloaded chat and search checkpoints, install `.[search,test]` and run `python -m tests.get_test_models`. Set `GLEEFULTRANSFORMER_TEST_MODELS` to use a fixture directory other than `models/`. For guide changes, run `mkdocs build --strict` from `docs/` after installing `docs/requirements.txt`.
+For tests that use the downloaded chat checkpoint, run `python -m tests.get_test_models`. Set `GLEEFULTRANSFORMER_TEST_MODELS` to use a fixture directory other than `models/`. For guide changes, run `mkdocs build --strict` from `docs/` after installing `docs/requirements.txt`.
 
 ## Using the MCP tools
 

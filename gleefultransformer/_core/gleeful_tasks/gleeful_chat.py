@@ -72,7 +72,6 @@ from gleefultransformer._core.utils import (
 )
 from gleefultransformer._core.utils.train.get_tok_data import TokenizedDataset
 from gleefultransformer._core.validator import EvalValidator, TrainValidator
-from gleefultransformer.gleefulsearch import GleefulSearch
 
 if TYPE_CHECKING:
     from peft import LoraConfig
@@ -87,11 +86,9 @@ class GleefulChat:
         *,
         trust_remote_code: bool = False,
         tokenizer: str | os.PathLike[str] | PreTrainedTokenizerBase | None = None,
-        gleeful_search: GleefulSearch | None = None,
         adapter: "LoraConfig | None" = None,
         quantization: Literal["nf4"] | BitsAndBytesConfig | None = None,
     ):
-        self.gleeful_search = gleeful_search
         self.logger = get_logger()
         if tokenizer is None and not isinstance(model_name, (str, os.PathLike)):
             raise ValueError("Pass a tokenizer when providing a loaded model or no model.")
@@ -133,41 +130,9 @@ class GleefulChat:
     def stream(
         self, text: str | list[dict], args: CHATCallArgs | None = None
     ) -> Iterator[CHATStreamResult]:
-        """Yield reply text, reasoning markers, and optional search results."""
+        """Yield reply text and reasoning markers."""
         args = args if args is not None else CHATCallArgs()
         messages = format_messages(text)
-        if self.gleeful_search is not None:
-            query_index = next((
-                index for index in range(len(messages) - 1, -1, -1)
-                if messages[index]["role"] == "user"
-            ), None)
-            query = messages[query_index].get("content") if query_index is not None else None
-            if not isinstance(query, str):
-                raise GleefulInputError("Search requires a user message with text as the query.")
-            yield CHATStreamResult(text="", marker="search", payload={"query": query})
-            passages = []
-            for result in self.gleeful_search(query, args=args.search_args) or ():
-                yield CHATStreamResult(
-                    text="",
-                    marker="search_result",
-                    payload={
-                        "text": result.text,
-                        "best_sentence": result.best_sentence,
-                        "metadata": result.metadata,
-                    },
-                )
-                passages.append(result.text)
-
-            if passages:
-                context = "\n\n".join(passages)
-                messages[query_index] = {
-                    **messages[query_index],
-                    "content": (
-                        f"Based on the search query: '{query}'. "
-                        f"The following data may be relevant: ' {context} '\n\n{query}"
-                    ),
-                }
-
         self._get_model_ready_inference()
         inputs = self.tokenizer.apply_chat_template(
             messages,

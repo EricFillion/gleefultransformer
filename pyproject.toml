@@ -2,7 +2,7 @@
 name = "gleefultransformer"
 version = "0.0.1"
 requires-python = ">=3.11"
-description = "Run, stream, and fine-tune chat models in Python, with optional document retrieval."
+description = "Run, stream, and fine-tune chat models in Python."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -12,8 +12,7 @@ keywords = [
     "gleeful",
     "nlp",
     "training",
-    "fine-tuning",
-    "rag"
+    "fine-tuning"
 ]
 classifiers = [
     "Intended Audience :: Developers",
@@ -49,7 +48,6 @@ Documentation = "https://ericfillion.github.io/gleefultransformer/"
 Repository = "https://github.com/EricFillion/gleefultransformer"
 
 [project.optional-dependencies]
-search = ["sentence-transformers>=5.7,<6"]
 test = ["pytest>=7.4"]
 qlora = [
     "peft>=0.22,<1",
