@@ -4,8 +4,19 @@ site_url: https://ericfillion.github.io/gleefultransformer/
 
 theme:
   name: material
+  custom_dir: overrides
+  palette:
+    scheme: slate
+    primary: custom
+    accent: custom
+  font:
+    text: Inter
+    code: IBM Plex Mono
   features:
     - content.code.copy
+
+extra_css:
+  - stylesheets/gleeful.css
 
 markdown_extensions:
   - pymdownx.highlight:
