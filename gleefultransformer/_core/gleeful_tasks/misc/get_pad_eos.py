@@ -13,7 +13,8 @@ def get_pad_eos(tokenizer: PreTrainedTokenizer, model: PreTrainedModel):
             "Tokenizer doesn't have a pad_token_id or eos_token_id token"
         )
 
-    eos_id = getattr(model.generation_config, "eos_token_id", None)
+    generation_config = getattr(model, "generation_config", None)
+    eos_id = getattr(generation_config, "eos_token_id", None)
     if eos_id is None:
         eos_id = model.config.eos_token_id
     if eos_id is None:

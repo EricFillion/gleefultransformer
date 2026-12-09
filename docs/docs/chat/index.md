@@ -4,6 +4,10 @@
 
 `GleefulChat` loads a causal language model from a Hugging Face model ID or a local directory. You can also pass a loaded model with its tokenizer. The tokenizer needs a chat template, which determines the supported roles and how messages are formatted.
 
+The text chat loader uses Transformers' `AutoModelForCausalLM`. It can load instruction-tuned checkpoints such as Qwen2.5 and Qwen3, Llama 2 Chat and Llama 3 Instruct, and Gemma and Gemma 2 instruction-tuned models. Check the individual checkpoint for a chat template and supported message roles.
+
+For a local Qwen4 snapshot, keep `tokenizer-compat/` in the model directory so Gleeful can load the chat and response templates.
+
 ## Call
 
 Pass a prompt string or a list of messages with `role` and `content`. The call returns a `CHATResult` with the reply in `text`.

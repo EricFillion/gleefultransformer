@@ -19,6 +19,8 @@ from transformers import (
     LlamaConfig,
     LlamaForCausalLM,
     PreTrainedTokenizerFast,
+    Qwen4MoeForCausalLM,
+    Qwen4MoeTextConfig,
 )
 
 from gleefultransformer import (
@@ -32,6 +34,7 @@ from gleefultransformer import (
 from gleefultransformer._core.gleeful_tasks import chat_adapters
 from gleefultransformer._core.gleeful_tasks.chat_stream_handlers import stream_events
 from gleefultransformer._core.loops.train_loop import debug_hook_post_checkpoint
+from gleefultransformer.mcp.registry import Registry, tokenizer_digest
 
 
 def make_chat_model(tokenizer):
@@ -111,6 +114,50 @@ def test_chat_passes_roles_through_to_the_tokenizer(tokenizer, monkeypatch):
     settings = CHATCallArgs(min_len=1, max_len=1, temp=0)
     assert isinstance(chat(messages, args=settings), CHATResult)
     assert seen == [messages]
+
+
+def test_qwen4_snapshot_uses_the_compat_tokenizer(tmp_path, tokenizer, monkeypatch):
+    checkpoint = tmp_path / "qwen4"
+    model = Qwen4MoeForCausalLM(Qwen4MoeTextConfig(
+        vocab_size=len(tokenizer), max_position_embeddings=32, hidden_size=16,
+        num_hidden_layers=2, layer_types=["linear_attention", "indexed_attention"],
+        num_attention_heads=2, num_key_value_heads=1, head_dim=8,
+        linear_num_key_heads=1, linear_num_value_heads=1, linear_key_head_dim=8,
+        linear_value_head_dim=8, hc_count=2, hc_lowrank=4, num_experts=2,
+        num_experts_per_tok=1, moe_intermediate_size=8, shared_expert_intermediate_size=8,
+        indexer_n_heads=2, indexer_head_dim=8, indexer_budget=8, indexer_compress_ratio=2,
+        pad_token_id=0, eos_token_id=2,
+    ))
+    model.generation_config.eos_token_id = [2, 5]
+    model.save_pretrained(checkpoint)
+    (checkpoint / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "Qwen4Tokenizer"}), encoding="utf-8",
+    )
+    tokenizer.save_pretrained(checkpoint / "tokenizer-compat")
+
+    chat = GleefulChat(model_name=checkpoint)
+    assert isinstance(chat.model, Qwen4MoeForCausalLM)
+    assert chat.tokenizer.sanitize_control_tokens
+    assert isinstance(chat("hello hello", CHATCallArgs(max_len=2, temp=0)), CHATResult)
+
+    def generate(*, input_ids, streamer, eos_token_id, **kwargs):
+        assert eos_token_id == [2, 5]
+        streamer.put(input_ids.cpu())
+        streamer.put(torch.tensor([tokenizer.convert_tokens_to_ids("world")]))
+        streamer.end()
+
+    monkeypatch.setattr(chat.model, "generate", generate)
+    assert chat("hello").text == "world"
+
+    (tmp_path / "registry.json").write_text(json.dumps({"models": [{
+        "id": "qwen4", "path": "qwen4", "revision": "local",
+    }]}), encoding="utf-8")
+    registered = Registry(tmp_path).model("qwen4")
+    assert registered["tokenizer_sha256"] == tokenizer_digest(chat.tokenizer)
+
+    exported = tmp_path / "exported"
+    chat.save(exported)
+    assert GleefulChat(model_name=exported).tokenizer.sanitize_control_tokens
 
 
 def test_chat_stops_on_additional_generation_config_eos(tokenizer):
