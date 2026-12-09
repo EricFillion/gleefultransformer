@@ -9,6 +9,7 @@ from transformers import (
     PreTrainedModel,
     PreTrainedTokenizerBase,
 )
+from transformers.models.auto.tokenization_auto import get_tokenizer_config
 
 from gleefultransformer._core.exceptions import GleefulLoadModelError, GleefulLoadTokenizerError
 
@@ -61,20 +62,25 @@ def get_model(
 
 
 def _load_tokenizer(
-    tokenizer_path: str, trust_remote_code: bool, *, revision: Optional[str] = None
+    tokenizer_path: str,
+    trust_remote_code: bool,
+    *,
+    revision: Optional[str] = None,
+    local_files_only: bool = False,
 ):
     try:
-        tokenizer = AutoTokenizer.from_pretrained(
-            tokenizer_path,
-            trust_remote_code=trust_remote_code,
-            revision=revision,
+        options = {"revision": revision, "local_files_only": local_files_only}
+        tokenizer_config = get_tokenizer_config(tokenizer_path, **options)
+        if tokenizer_config.get("tokenizer_class") == "Qwen4Tokenizer":
+            # Qwen publishes the standard chat and response templates with its fast tokenizer.
+            options.update(subfolder="tokenizer-compat", sanitize_control_tokens=True)
+        return AutoTokenizer.from_pretrained(
+            tokenizer_path, trust_remote_code=trust_remote_code, **options
         )
-
-        return tokenizer
     except Exception as e:
         raise GleefulLoadTokenizerError(
             f"Failed to load tokenizer from '{tokenizer_path}': {e}"
-        )
+        ) from e
 
 
 def get_tokenizer(
@@ -83,6 +89,7 @@ def get_tokenizer(
     trust_remote_code: bool,
     *,
     revision: Optional[str] = None,
+    local_files_only: bool = False,
 ) -> PreTrainedTokenizerBase:
     if (
         tokenizer_path is None
@@ -91,12 +98,14 @@ def get_tokenizer(
             tokenizer_path=model_name_path,
             trust_remote_code=trust_remote_code,
             revision=revision,
+            local_files_only=local_files_only,
         )
 
     elif isinstance(tokenizer_path, str):
         tokenizer = _load_tokenizer(
             tokenizer_path=tokenizer_path,
             trust_remote_code=trust_remote_code,
+            local_files_only=local_files_only,
         )
 
     elif isinstance(tokenizer_path, PreTrainedTokenizerBase):

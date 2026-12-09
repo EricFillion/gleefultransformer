@@ -148,6 +148,9 @@ def tokenizer_digest(tokenizer):
         "truncation_side": tokenizer.truncation_side,
         "model_max_length": tokenizer.model_max_length,
     }
+    if getattr(tokenizer, "sanitize_control_tokens", False):
+        options["sanitize_control_tokens"] = True
+        options["chat_control_tokens"] = tokenizer.chat_control_tokens
     if backend is not None:
         backend_data = json.loads(backend.to_str())
         # These mutable request settings are represented by the options above.
@@ -161,17 +164,17 @@ def tokenizer_digest(tokenizer):
 
 @lru_cache(maxsize=4)
 def _load_tokenizer(path, snapshot_digest):
-    from transformers import AutoConfig, AutoTokenizer
+    from transformers import AutoConfig
 
+    from gleefultransformer._core.exceptions import GleefulLoadTokenizerError
     from gleefultransformer._core.utils.init.get_components import get_tokenizer
 
     try:
         config = AutoConfig.from_pretrained(path, local_files_only=True, trust_remote_code=False)
-        tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
-        tokenizer = get_tokenizer(path, tokenizer, trust_remote_code=False)
+        tokenizer = get_tokenizer(path, None, trust_remote_code=False, local_files_only=True)
         if not tokenizer.get_chat_template():
             raise ValueError("no chat template")
-    except (OSError, ValueError, TypeError, ImportError, TemplateError) as exc:
+    except (OSError, ValueError, TypeError, ImportError, TemplateError, GleefulLoadTokenizerError) as exc:
         raise ServiceError(
             "invalid_model", "The model must have a local configuration and tokenizer with a chat template."
         ) from exc
