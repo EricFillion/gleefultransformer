@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from .errors import ServiceError
 from .registry import Registry
+from .sources import validate_sources
 from .store import RunStore
 
 _TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
@@ -36,8 +37,13 @@ def _public_dataset(record):
 
 class RunService:
     def __init__(self, workspace: Path):
-        self.registry = Registry(workspace)
+        self.workspace = Path(workspace).resolve()
+        Registry(self.workspace)
         self.store = RunStore(workspace)
+
+    @property
+    def registry(self):
+        return Registry(self.workspace)
 
     def _exported_models(self):
         return [
@@ -94,18 +100,29 @@ class RunService:
         if previous is not None:
             return previous
         model_id = recipe["model_id"]
-        plan = self.registry.plan(
-            {**recipe, "mode": "supervised"}, model=self._exported_model(model_id)
+        registry = self.registry
+        exported_model = self._exported_model(model_id)
+        if recipe.get("model_source") is not None or recipe.get("dataset_source") is not None:
+            validate_sources(recipe, registry.limits)
+            if recipe.get("model_source") is not None and exported_model is not None:
+                raise ServiceError("invalid_recipe", "The source ID is already used by an exported model.")
+            return self.store.submit(
+                "finetune", request_id,
+                {"model_id": model_id, "source_recipe": recipe, "exported_model": exported_model},
+                request_payload=recipe,
+            )
+        plan = registry.plan(
+            {**recipe, "mode": "supervised"}, model=exported_model
         )
         return self.store.submit(
             "finetune", request_id, {"model_id": model_id, **plan}, request_payload=recipe
         )
 
-    def submit_evaluation(self, model_id, dataset_id, request_id, *, max_sequence_tokens=None):
+    def submit_evaluation(self, model_id, dataset_id, request_id, *, max_sequence_tokens=None, eval_batch_size=1):
         request = {
             "model_id": model_id,
             "dataset_id": dataset_id,
-            "batch_size": 1,  # Preserve request IDs from evaluations submitted with the old default.
+            "batch_size": eval_batch_size,  # Preserve request IDs from evaluations submitted with the old default.
             "max_sequence_tokens": max_sequence_tokens,
         }
         previous = self.store.lookup_request("evaluation", request_id, request)
@@ -115,6 +132,7 @@ class RunService:
             "mode": "evaluation",
             "model_id": model_id,
             "validation_dataset_id": dataset_id,
+            "eval_batch_size": eval_batch_size,
             **({"max_sequence_tokens": max_sequence_tokens} if max_sequence_tokens is not None else {}),
         }, model=self._exported_model(model_id))
         payload = {

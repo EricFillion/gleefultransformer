@@ -62,6 +62,19 @@ def test_rows_over_cap_reported_but_cannot_be_submitted(workspace):
         registry.plan({"model_id": "small", "train_dataset_id": "train-set", "max_steps": 1, "max_sequence_tokens": 2})
 
 
+def test_training_defaults_and_epoch_recipes(workspace):
+    data = workspace / "train.jsonl"
+    data.write_bytes(data.read_bytes() * 5)
+    registry = Registry(workspace)
+    recipe = {"model_id": "small", "train_dataset_id": "train-set", "validation_dataset_id": "held-out"}
+    settings = registry.plan({**recipe, "batch_size": 2, "gradient_accumulation_steps": 2})["settings"]
+    assert settings["max_steps"] == settings["eval_steps"] == 2
+    assert settings["checkpoint_steps"] == 0
+    assert registry.plan({**recipe, "max_steps": 10_000})["settings"]["log_steps"] == 100
+    with pytest.raises(ServiceError, match="Choose either epochs or max_steps"):
+        registry.plan({**recipe, "epochs": 1, "max_steps": 2})
+
+
 def test_model_cache_rechecks_file_stats_and_path_confinement(workspace, monkeypatch):
     model_dir = workspace / "tiny"
     original = registry_module._file_digest

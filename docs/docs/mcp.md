@@ -11,6 +11,8 @@ GLEEFUL_WORKSPACE="$HOME/gleeful-mcp-workspace"
 mkdir -p "$GLEEFUL_WORKSPACE"/models "$GLEEFUL_WORKSPACE"/data
 ```
 
+To let the worker download and register the model and dataset, [connect the client](#connect) and [submit Hugging Face sources](#fine-tune-from-hugging-face-sources). To register files you already have, use the manual example below.
+
 Place a complete local causal model checkpoint with a chat template under the workspace. Use an unquantized checkpoint for supervised fine-tuning. The following command downloads one pinned snapshot and selects the files the Transformers loader needs. [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/main/en/guides/cli) · [SmolLM2-135M-Instruct snapshot](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/12fd25f77366fa6b3b4b768ec3050bf629380bac)
 
 ```sh
@@ -58,7 +60,7 @@ JSONL
 )
 ```
 
-Keep model and dataset contents fixed under their registered IDs. When you replace a snapshot or split, give it a new ID and restart the stdio server to reload the registry.
+Keep model and dataset contents fixed under their registered IDs. When you replace a snapshot or split, give it a new ID. The server reads updated registry entries on the next tool call.
 
 ## Connect
 
@@ -86,6 +88,35 @@ If your client uses `mcpServers` JSON, use this example and replace both paths.
 
 Open a client session and call `gleeful_find_model_profiles` to check that the connection works and your models are listed.
 
+## Fine-tune from Hugging Face sources
+
+After connecting the server and worker, you can ask your assistant to fine-tune a named Hugging Face model on a named dataset. It can include `model_source` and `dataset_source` directly in `gleeful_submit_finetune`. Use the existing registry IDs when the inputs are already present. The worker resolves sources to commits, downloads selected files into the workspace, creates disjoint chat JSONL splits, and registers the inputs before training. Poll the returned run ID through downloading, conversion, and training.
+
+```json
+{
+  "recipe": {
+    "model_id": "smollm2-135m",
+    "model_source": {"repo_id": "HuggingFaceTB/SmolLM2-135M-Instruct"},
+    "train_dataset_id": "wikihow-train",
+    "validation_dataset_id": "wikihow-validation",
+    "dataset_source": {
+      "repo_id": "HuggingFaceTB/cosmopedia",
+      "files": ["data/wikihow/*.parquet"],
+      "train_rows": 100,
+      "validation_rows": 20
+    },
+    "epochs": 1,
+    "max_sequence_tokens": 2300,
+    "lora": {"rank": 8, "alpha": 16}
+  },
+  "request_id": "wikihow-tutorial-v1"
+}
+```
+
+Install `gleefultransformer[qlora]` in the worker environment to enable LoRA. The default LoRA targets come from PEFT. Supply `target_modules` to choose the model modules explicitly. The worker exports the adapter and keeps a reference to the pinned base checkpoint so the export can be evaluated or used for replies.
+
+Choose Parquet or JSONL files that contain chat `messages` or prompt and response columns. The default columns are `prompt` and `text`. Set `prompt_column` and `response_column` for other names. The worker assigns distinct user prompts to the requested splits and checks sequence length against the model's chat template before training. Set `revision` on either source to select a specific commit. Models, raw data, converted splits, and the Hub cache go under the worker's workspace.
+
 ## Run a fine-tuning experiment
 
 The following JSON objects are tool arguments. Your MCP client handles the tool calls.
@@ -102,7 +133,7 @@ The following JSON objects are tool arguments. Your MCP client handles the tool 
     }
     ```
 
-3. Call `gleeful_submit_finetune` with a model ID, training dataset ID, step limit, and request ID. The validation dataset and sequence limit are optional. The server checks the inputs before queuing the job. Repeat the same request and request ID after a client timeout to recover the existing run. Use a new request ID if you change the recipe.
+3. Call `gleeful_submit_finetune` with a model ID, training dataset ID, and request ID. Set `epochs` for full passes or `max_steps` for a fixed optimizer-step budget. The default is one epoch. The validation dataset and sequence limit are optional. The server checks registered inputs before queuing the job. Repeat the same request and request ID after a client timeout to recover the existing run. Use a new request ID if you change the recipe.
 
     ```json
     {
@@ -131,7 +162,7 @@ The following JSON objects are tool arguments. Your MCP client handles the tool 
 
 ## Read and stop runs
 
-Run snapshots include state, phase, timestamps, and progress or metrics as they become available. Use `poll_after_ms` for active runs. Terminal states are `succeeded`, `failed`, `cancelled`, and `interrupted`. Failed runs stay readable and return a structured `error` when available.
+Run snapshots include state, phase, timestamps, and progress or metrics as they become available. Use `poll_after_ms` for active runs. During training, `metrics.training` reports the latest logged loss and `artifacts.loss_curve` points to the workspace-relative plot when available. The final result includes the workspace-relative `export_path`. Terminal states are `succeeded`, `failed`, `cancelled`, and `interrupted`. Failed runs stay readable and return a structured `error` when available.
 
 The workspace database at `.gleeful/runs.sqlite3` stores messages submitted for reply jobs and the replies they generate. The worker writes run files under `.gleeful/artifacts/`, including copies of the JSONL files used for training and evaluation.
 
@@ -139,8 +170,10 @@ Call `gleeful_request_run_stop` with a `run_id` to cancel queued work. For an ac
 
 ## Limits
 
-The MCP server uses local stdio and local registered inputs. Job submission enforces workspace limits for dataset size, optimizer steps, and sequence length. Training and evaluation use one example per batch. A workspace accepts up to 32 queued runs. Rows over the effective sequence limit are rejected. `gleeful_reply_to_messages` accepts up to 512 requested new tokens and only starts when the workspace worker has no queued or running jobs. Generation also respects the model's remaining context. The server waits up to 30 seconds for a reply.
+By default, a workspace allows 10,000 optimizer steps, 128 MiB and 100,000 rows per split, and 128 GiB each for models and exports. Configure these with `limits` in `registry.json`. The default training sequence limit is 4,096 tokens, up to the model's context length, and the default workspace ceiling is 8,192. Set `max_sequence_tokens` in the recipe to choose a different training limit. Rows over the effective limit are rejected. Exported checkpoints must fit within both `max_model_bytes` and `max_output_bytes`.
 
-In `registry.json`, `limits.max_model_bytes` and `limits.max_output_bytes` default to 64 GiB each. Registered checkpoints must fit within the model limit. Exported checkpoints must fit within both limits.
+Batch size and gradient accumulation default to one. Set `batch_size`, `eval_batch_size`, and `gradient_accumulation_steps` in the recipe to tune them. An attached validation dataset is evaluated at the end by default. Set `eval_steps` for periodic evaluation or `0` to disable it. Set `checkpoint_steps` to save intermediate checkpoints. Loss logging defaults to roughly 100 updates for long runs, and `log_steps` sets the precise cadence.
 
-Use the [Python training guide](chat/train.md) to customize training settings, use LoRA or QLoRA, or resume from a checkpoint.
+A workspace accepts up to 32 queued runs. `gleeful_reply_to_messages` accepts up to 512 requested new tokens and only starts when the workspace worker has no queued or running jobs. Generation also respects the model's remaining context. The server waits up to 30 seconds for a reply.
+
+Use the [Python training guide](chat/train.md) for QLoRA, custom memory management, or checkpoint resume.

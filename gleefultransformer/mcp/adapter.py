@@ -12,6 +12,9 @@ Identifier = Annotated[str, Field(min_length=1, max_length=128)]
 Cursor = Annotated[str, Field(max_length=512)]
 PageLimit = Annotated[int, Field(ge=1, le=100)]
 SequenceLimit = Annotated[int, Field(ge=2, le=32768)]
+PositiveInt = Annotated[int, Field(ge=1)]
+NonnegativeInt = Annotated[int, Field(ge=0)]
+HubReference = Annotated[str, Field(min_length=1, max_length=256)]
 Operation = Literal["finetune", "evaluation", "reply"]
 Role = Literal["train", "validation", "test"]
 State = Literal[
@@ -19,14 +22,45 @@ State = Literal[
 ]
 
 
-class Recipe(BaseModel):
+class StrictInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
+
+class LoRARecipe(StrictInput):
+    rank: Annotated[int, Field(ge=1, le=128)] = 8
+    alpha: Annotated[int, Field(ge=1, le=512)] = 16
+    target_modules: Annotated[list[Identifier], Field(min_length=1, max_length=32)] | None = None
+
+
+class ModelSource(StrictInput):
+    repo_id: HubReference
+    revision: HubReference | None = None
+
+
+class DatasetSource(ModelSource):
+    files: Annotated[list[HubReference], Field(min_length=1, max_length=32)]
+    train_rows: PositiveInt
+    validation_rows: NonnegativeInt = 0
+    prompt_column: HubReference = "prompt"
+    response_column: HubReference = "text"
+
+
+class Recipe(StrictInput):
     model_id: Identifier
     train_dataset_id: Identifier
-    max_steps: Annotated[int, Field(ge=1)]
+    max_steps: PositiveInt | None = None
+    epochs: PositiveInt | None = None
     validation_dataset_id: Identifier | None = None
     max_sequence_tokens: SequenceLimit | None = None
+    batch_size: PositiveInt | None = None
+    eval_batch_size: PositiveInt | None = None
+    gradient_accumulation_steps: PositiveInt | None = None
+    log_steps: PositiveInt | None = None
+    eval_steps: NonnegativeInt | None = None
+    checkpoint_steps: NonnegativeInt | None = None
+    lora: LoRARecipe | None = None
+    model_source: ModelSource | None = None
+    dataset_source: DatasetSource | None = None
 
 
 class ChatMessage(BaseModel):
@@ -113,6 +147,7 @@ class FineTuneResult(BaseModel):
     final_model_id: str
     final_train_loss: float | None
     best_eval_loss: float | None
+    export_path: str | None = None
     validation: TrainingValidationReport | None = None
 
 
@@ -160,8 +195,10 @@ def create_server(service: RunService) -> MCPServer:
         "GleefulTransformer",
         title="Gleeful Transformer",
         instructions=(
-            "Choose registered model and dataset IDs. Submit supervised chat fine-tuning, "
-            "then poll by run ID. Evaluate the exported model on the same held-out split before comparing it."
+            "Reuse registered IDs when available. When the user names Hugging Face sources, provide "
+            "model_source or dataset_source with IDs for the worker to download and register them in the workspace. "
+            "Set lora for adapter training. Submit once and poll by run ID, including during source preparation. "
+            "Evaluate the exported model on the same held-out split before comparing it."
         ),
     )
 
@@ -184,7 +221,7 @@ def create_server(service: RunService) -> MCPServer:
 
     @server.tool()
     def gleeful_submit_finetune(recipe: Recipe, request_id: Identifier) -> RunSnapshot:
-        """Validate and enqueue a supervised fine-tune. Retry with the same request ID."""
+        """Enqueue supervised training, optionally staging Hugging Face inputs. Retry with the same request ID."""
         return _result(
             RunSnapshot, service.submit_finetune, recipe.model_dump(exclude_none=True),
             request_id,
@@ -194,11 +231,12 @@ def create_server(service: RunService) -> MCPServer:
     def gleeful_submit_dataset_evaluation(
         model_id: Identifier, dataset_id: Identifier, request_id: Identifier,
         max_sequence_tokens: SequenceLimit | None = None,
+        eval_batch_size: PositiveInt = 1,
     ) -> RunSnapshot:
         """Enqueue loss evaluation on a registered chat split."""
         return _result(
             RunSnapshot, service.submit_evaluation, model_id, dataset_id, request_id,
-            max_sequence_tokens=max_sequence_tokens,
+            max_sequence_tokens=max_sequence_tokens, eval_batch_size=eval_batch_size,
         )
 
     @server.tool()

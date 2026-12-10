@@ -120,6 +120,8 @@ class GleefulTrackerCallback(TrainerCallback):
         if "learning_rate" in logs:
             self.state.lr = float(logs["learning_rate"])
         self._finish_record(control)
+        if "loss" in logs:
+            self._notify("log", state, control, loss=logs["loss"])
 
     def on_evaluate(self, args, state, control, metrics, **kwargs):
         eval_loss = metrics.get("eval_loss")
