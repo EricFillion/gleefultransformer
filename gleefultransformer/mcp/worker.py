@@ -1,6 +1,7 @@
 """Independent worker for the local Gleeful Transformer MCP queue."""
 
 import hashlib
+import json
 import logging
 import math
 import os
@@ -19,7 +20,8 @@ from gleefultransformer import CHATCallArgs, CHATTokArgs, GleefulChat, GleefulEv
 from gleefultransformer._core.utils import get_device, get_precision
 
 from .errors import ServiceError
-from .registry import model_digest, tokenizer_digest
+from .registry import LIMITS, model_digest, tokenizer_digest
+from .sources import prepare_sources
 from .store import RunStore
 
 _LOGGER = logging.getLogger(__name__)
@@ -127,8 +129,8 @@ class _Worker:
 
     def _pin_dataset(self, record, destination: Path, limits):
         source = self._local_path(record)
-        max_bytes = limits.get("max_dataset_bytes", 32 * 1024 ** 2)
-        max_row_bytes = limits.get("max_row_bytes", 256 * 1024)
+        max_bytes = limits.get("max_dataset_bytes", LIMITS["max_dataset_bytes"][0])
+        max_row_bytes = limits.get("max_row_bytes", LIMITS["max_row_bytes"][0])
         digest = hashlib.sha256()
         row_count = size = 0
         with source.open("rb") as original, destination.open("xb") as snapshot:
@@ -143,22 +145,42 @@ class _Worker:
             raise ServiceError("snapshot_changed", "A registered dataset has changed. Register the new revision.")
         return row_count
 
-    def _load_model(self, record, limits, *, cache_reply=False):
+    def _verified_model_path(self, record, limits):
         source = self._local_path(record)
         digest = model_digest(
             source, workspace=self.workspace,
-            max_bytes=limits.get("max_model_bytes", 64 * 1024 ** 3),
-            max_files=limits.get("max_model_files", 2048),
+            max_bytes=limits.get("max_model_bytes", LIMITS["max_model_bytes"][0]),
+            max_files=limits.get("max_model_files", LIMITS["max_model_files"][0]),
         )
         if digest != record["sha256"]:
             raise ServiceError("snapshot_changed", "A registered model has changed. Register the new revision.")
-        if (source / "adapter_config.json").is_file():
-            raise ServiceError("invalid_model", "This worker requires a consolidated local model.")
-        key = (source, digest)
+        return source
+
+    def _load_model(self, record, limits, *, cache_reply=False, lora=None):
+        source = self._verified_model_path(record, limits)
+        adapter_config = source / "adapter_config.json"
+        base_record = record.get("adapter_base")
+        if adapter_config.is_file():
+            if base_record is None:
+                raise ServiceError("invalid_model", "The local adapter needs its pinned base checkpoint.")
+            base_path = self._verified_model_path(base_record, limits)
+            config = json.loads(adapter_config.read_text(encoding="utf-8"))
+            if config.get("base_model_name_or_path") != str(base_path):
+                raise ServiceError("snapshot_changed", "The adapter no longer refers to its pinned local base.")
+        key = (source, record["sha256"])
         if cache_reply and self._reply_model is not None and self._reply_model[0] == key:
             return self._reply_model[1]
         self._reply_model = None
-        chat = GleefulChat(model_name=source, trust_remote_code=False)
+        adapter = None
+        if lora is not None:
+            try:
+                from peft import LoraConfig
+            except ImportError as exc:
+                raise ServiceError("missing_dependency", "LoRA requires gleefultransformer[qlora].") from exc
+            adapter = LoraConfig(r=lora.get("rank", 8), lora_alpha=lora.get("alpha", 16),
+                                 target_modules=lora.get("target_modules"))
+        chat = GleefulChat(model_name=str(source) if adapter is not None or base_record is not None else source,
+                           trust_remote_code=False, adapter=adapter)
         chat.device = self.device
         chat.precision_type = get_precision(self.device)
         if cache_reply:
@@ -179,6 +201,8 @@ class _Worker:
 
     def _observer(self, run_id, provenance):
         last_update = None
+        metrics = {}
+        training_dir = self.artifacts / run_id / "training"
 
         def observe(event, fields):
             nonlocal last_update
@@ -196,13 +220,18 @@ class _Worker:
                 "phase": "training",
                 "progress": {"current_step": current_step, "total_steps": total_steps},
             }
+            if event == "log":
+                metrics["training"] = {**_loss_report(fields["loss"]), "step": current_step}
             if event == "evaluation" and provenance is not None and fields["loss"] is not None:
-                update["metrics"] = {
-                    "validation": {
-                        **provenance,
-                        **_loss_report(fields["loss"]),
-                        "step": current_step,
-                    },
+                metrics["validation"] = {
+                    **provenance, **_loss_report(fields["loss"]), "step": current_step,
+                }
+            if event in {"log", "evaluation", "checkpoint"}:
+                update["metrics"] = metrics
+                update["artifacts"] = {
+                    key: str(path.relative_to(self.workspace))
+                    for key, filename in (("loss_curve", "loss_curve.png"), ("training_log", "logs.jsonl"))
+                    if (path := training_dir / filename).is_file()
                 }
             snapshot = self.store.update(run_id, self.id, **update)
             last_update = now
@@ -214,6 +243,14 @@ class _Worker:
         return observe
 
     def _finetune(self, run_id, payload, directory):
+        if "source_recipe" in payload:
+            recipe = payload["source_recipe"]
+            registry = prepare_sources(
+                self.workspace, recipe, lambda phase: self._phase(run_id, phase),
+                lambda: self._check_cancel(run_id),
+            )
+            training = {key: value for key, value in recipe.items() if key not in {"model_source", "dataset_source"}}
+            payload = registry.plan(training, model=payload.get("exported_model"))
         model = payload["model"]
         settings = payload["settings"]
         limits = payload.get("limits", {})
@@ -230,7 +267,7 @@ class _Worker:
             provenance["input_model_revision"] = provenance.pop("model_revision")
 
         self._phase(run_id, "loading_model")
-        chat = self._load_model(model, limits)
+        chat = self._load_model(model, limits, lora=settings.get("lora"))
         if getattr(chat.model, "is_quantized", False):
             raise ServiceError("invalid_model", "Fine-tuning requires an unquantized model.")
         self._phase(run_id, "tokenizing")
@@ -254,33 +291,37 @@ class _Worker:
         del chat
         self._check_cancel(run_id)
 
-        # Register a model only after the same loader can reopen its export.
-        verified = GleefulChat(model_name=staging, trust_remote_code=False)
-        tokenizer_sha = tokenizer_digest(verified.tokenizer)
-        del verified
         digest = model_digest(
             staging, workspace=self.workspace,
-            max_bytes=min(limits.get("max_output_bytes", 64 * 1024 ** 3),
-                          limits.get("max_model_bytes", 64 * 1024 ** 3)),
-            max_files=limits.get("max_model_files", 2048),
+            max_bytes=min(limits.get("max_output_bytes", LIMITS["max_output_bytes"][0]),
+                          limits.get("max_model_bytes", LIMITS["max_model_bytes"][0])),
+            max_files=limits.get("max_model_files", LIMITS["max_model_files"][0]),
         )
         self._check_cancel(run_id)
-        final = directory / "model"
-        staging.rename(final)
-
         artifact_id = f"mdl_{run_id.removeprefix('run_')}"
         published = {
             **model,
             "id": artifact_id, "model_id": artifact_id,
-            "path": str(final),
+            "path": str(staging),
             "origin": "export",
             "sha256": digest, "revision": f"sha256:{digest}",
-            "tokenizer_sha256": tokenizer_sha, "tokenizer_revision": f"sha256:{tokenizer_sha}",
         }
+        if (staging / "adapter_config.json").is_file():
+            published["adapter_base"] = model.get("adapter_base") or model
+        # Register an export only after the worker can reload it with its pinned inputs.
+        verified = self._load_model(published, limits)
+        tokenizer_sha = tokenizer_digest(verified.tokenizer)
+        del verified
+        self._check_cancel(run_id)
+        final = directory / "model"
+        staging.rename(final)
+        published.update(path=str(final), tokenizer_sha256=tokenizer_sha,
+                         tokenizer_revision=f"sha256:{tokenizer_sha}")
         result = {
             "final_model_id": artifact_id,
             "final_train_loss": _metric(output.final_train_loss),
             "best_eval_loss": _metric(output.best_eval_loss),
+            "export_path": str(final.relative_to(self.workspace)),
         }
         if provenance is not None and output.final_eval_loss is not None:
             result["validation"] = {**provenance, **_loss_report(output.final_eval_loss)}

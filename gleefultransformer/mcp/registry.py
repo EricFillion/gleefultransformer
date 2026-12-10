@@ -9,6 +9,8 @@ from pathlib import Path
 
 from jinja2 import TemplateError
 
+from gleefultransformer._core.utils.train.get_num_training_steps import get_num_training_steps
+
 from .errors import ServiceError
 
 
@@ -21,19 +23,25 @@ _DATASET_ROLES = {"train", "validation", "test"}
 _MESSAGE_ROLES = {"system", "developer", "user", "assistant", "tool"}
 _MODEL_OPERATIONS = ("chat", "supervised", "evaluation")
 _PUBLIC_OPERATIONS = {"chat": "reply", "supervised": "finetune", "evaluation": "evaluation"}
-_LIMITS = {
+LIMITS = {
     # Each pair contains the default and the largest workspace override.
-    "max_dataset_bytes": (32 * _MIB, 256 * _MIB),
-    "max_dataset_rows": (20_000, 100_000),
+    "max_dataset_bytes": (128 * _MIB, 1024 * _MIB),
+    "max_dataset_rows": (100_000, 1_000_000),
     "max_row_bytes": (256 * 1024, _MIB),
     "max_messages_per_row": (64, 128),
-    "max_sequence_tokens": (4096, 32_768),
-    "max_steps": (128, 10_000),
-    "max_model_bytes": (64 * _GIB, 256 * _GIB),
+    "max_sequence_tokens": (8192, 32_768),
+    "max_steps": (10_000, 100_000),
+    "max_batch_size": (32, 256),
+    "max_gradient_accumulation_steps": (32, 256),
+    "max_model_bytes": (128 * _GIB, 256 * _GIB),
     "max_model_files": (2048, 8192),
-    "max_output_bytes": (64 * _GIB, 256 * _GIB),
+    "max_output_bytes": (128 * _GIB, 256 * _GIB),
 }
 _COMMON_FIELDS = {"mode", "model_id", "validation_dataset_id", "max_sequence_tokens"}
+_TRAIN_FIELDS = {
+    "train_dataset_id", "max_steps", "epochs", "batch_size", "eval_batch_size",
+    "gradient_accumulation_steps", "eval_steps", "checkpoint_steps", "log_steps", "lora",
+}
 
 
 def _json_bytes(value):
@@ -70,7 +78,7 @@ def _file_digest(path, byte_limit):
     return digest.hexdigest(), size
 
 
-def dataset_digest(path, *, max_bytes=_LIMITS["max_dataset_bytes"][0]):
+def dataset_digest(path, *, max_bytes=LIMITS["max_dataset_bytes"][0]):
     """Hash the exact JSONL bytes through a bounded, streaming read."""
     try:
         return _file_digest(Path(path), max_bytes)[0]
@@ -96,8 +104,8 @@ def _model_content_digest(manifest):
 
 
 def model_digest(
-    path, *, workspace=None, max_bytes=_LIMITS["max_model_bytes"][0],
-    max_files=_LIMITS["max_model_files"][0],
+    path, *, workspace=None, max_bytes=LIMITS["max_model_bytes"][0],
+    max_files=LIMITS["max_model_files"][0],
 ):
     """Content identity of a local checkpoint, including weights and tokenizer files."""
     try:
@@ -210,12 +218,11 @@ class Registry:
         if type(document.get("version", 1)) is not int or document.get("version", 1) != 1:
             raise ServiceError("invalid_registry", "Only registry version 1 is supported.")
         limits = document.get("limits", {})
-        retired_limits = {"max_batch_size", "max_gradient_accumulation_steps"}
-        if not isinstance(limits, dict) or limits.keys() - _LIMITS.keys() - retired_limits:
+        if not isinstance(limits, dict) or limits.keys() - LIMITS.keys():
             raise ServiceError("invalid_registry", "Unknown registry limit.")
         self.limits = {
             name: _bounded_int(limits.get(name, default), name, 1, maximum, code="invalid_registry")
-            for name, (default, maximum) in _LIMITS.items()
+            for name, (default, maximum) in LIMITS.items()
         }
         self._models = self._read_records(document.get("models", []), "model")
         self._datasets = self._read_records(document.get("datasets", []), "dataset")
@@ -363,7 +370,7 @@ class Registry:
     def _sequence_cap(self, model, requested):
         limit = self.limits["max_sequence_tokens"]
         limit = min(limit, model["max_sequence_tokens"] or limit)
-        return _bounded_int(min(512, limit) if requested is None else requested,
+        return _bounded_int(min(4096, limit) if requested is None else requested,
                             "max_sequence_tokens", 2, limit)
 
     def plan(self, recipe, *, model=None):
@@ -373,7 +380,7 @@ class Registry:
         mode = recipe.get("mode", "supervised")
         if mode not in ("supervised", "evaluation"):
             raise ServiceError("invalid_recipe", "Supported recipe modes are supervised and evaluation.")
-        fields = _COMMON_FIELDS | ({"train_dataset_id", "max_steps"} if mode == "supervised" else set())
+        fields = _COMMON_FIELDS | (_TRAIN_FIELDS if mode == "supervised" else {"eval_batch_size"})
         if recipe.keys() - fields:
             raise ServiceError("invalid_recipe", "The selected recipe contains unsupported settings.")
         model_id = recipe.get("model_id")
@@ -384,16 +391,33 @@ class Registry:
             raise ServiceError("invalid_recipe", "The selected model does not permit this operation.")
         settings = {
             "max_sequence_tokens": self._sequence_cap(model, recipe.get("max_sequence_tokens")),
-            "eval_batch_size": 1,
+            "eval_batch_size": _bounded_int(
+                recipe.get("eval_batch_size", 1), "eval_batch_size", 1, self.limits["max_batch_size"]
+            ),
             "seed": 42,
         }
+        step_limit = self.limits["max_steps"]
         if mode == "supervised":
-            max_steps = _bounded_int(recipe.get("max_steps"), "max_steps", 1, self.limits["max_steps"])
-            interval = min(8, max_steps)
+            max_steps = recipe.get("max_steps")
+            if max_steps is not None:
+                if "epochs" in recipe:
+                    raise ServiceError("invalid_recipe", "Choose either epochs or max_steps.")
+                _bounded_int(max_steps, "max_steps", 1, step_limit)
+            lora = recipe.get("lora")
+            if lora is not None:
+                if model.get("adapter_base"):
+                    raise ServiceError("invalid_recipe", "A fresh LoRA adapter requires a base checkpoint.")
+                settings["lora"] = lora
             settings.update(
-                max_steps=max_steps, batch_size=1, gradient_accumulation_steps=1,
-                learning_rate=2e-5, precision="auto", log_steps=1, checkpoint_steps=interval,
-                eval_steps=interval if recipe.get("validation_dataset_id") is not None else 0,
+                batch_size=_bounded_int(recipe.get("batch_size", 1), "batch_size", 1,
+                                        self.limits["max_batch_size"]),
+                gradient_accumulation_steps=_bounded_int(
+                    recipe.get("gradient_accumulation_steps", 1), "gradient_accumulation_steps", 1,
+                    self.limits["max_gradient_accumulation_steps"],
+                ),
+                learning_rate=2e-4 if lora is not None else 2e-5,
+                precision="auto",
+                checkpoint_steps=_bounded_int(recipe.get("checkpoint_steps", 0), "checkpoint_steps", 0, step_limit),
                 save_best=False,
             )
 
@@ -405,6 +429,8 @@ class Registry:
         if validation is not None and validation.get("role") not in allowed_roles:
             raise ServiceError("invalid_recipe", "The dataset role is incompatible with evaluation in this recipe.")
         train_id = recipe.get("train_dataset_id")
+        if mode == "supervised" and train_id is None:
+            raise ServiceError("invalid_recipe", "Supervised training requires train_dataset_id.")
         train = self.dataset(train_id) if mode == "supervised" else None
         if train is not None and train.get("role") not in {None, "train"}:
             raise ServiceError("invalid_recipe", "The training dataset must have the train role.")
@@ -417,6 +443,23 @@ class Registry:
             stats = self._check_pinned_dataset(dataset, model, settings["max_sequence_tokens"], name == "train")
             if stats["over_limit"]:
                 raise ServiceError("sequence_limit", f"{stats['over_limit']} {name} rows exceed max_sequence_tokens.")
+            dataset["row_count"] = stats["rows"]
+
+        if mode == "supervised":
+            if max_steps is None:
+                epochs = _bounded_int(recipe.get("epochs", 1), "epochs", 1, step_limit)
+                max_steps = get_num_training_steps(
+                    train_cases=train["row_count"], num_devices=1, epochs=epochs,
+                    gas=settings["gradient_accumulation_steps"], bs=settings["batch_size"],
+                )
+                _bounded_int(max_steps, "max_steps", 1, step_limit)
+            eval_steps = _bounded_int(
+                recipe.get("eval_steps", max_steps if validation is not None else 0), "eval_steps", 0, step_limit
+            )
+            if eval_steps and validation is None:
+                raise ServiceError("invalid_recipe", "Evaluation during training requires validation_dataset_id.")
+            log_steps = _bounded_int(recipe.get("log_steps", (max_steps + 99) // 100), "log_steps", 1, step_limit)
+            settings.update(max_steps=max_steps, eval_steps=eval_steps, log_steps=log_steps)
 
         return {
             "model": model,
