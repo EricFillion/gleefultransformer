@@ -111,6 +111,10 @@ def test_real_stdio_training_reconnect_evaluate_and_reply(workspace):
             await _call(client, "submit_finetune", {
                 "recipe": {**recipe, "max_sequence_tokens": 2}, "request_id": "over-limit",
             }, error="sequence_limit")
+            for source in ({}, {"model_source": {"repo_id": "org/model"}}):
+                await _call(client, "submit_finetune", {
+                    "recipe": {**recipe, **source, "quantization": "nf4"}, "request_id": "nf4-without-lora",
+                }, error="LoRA")
             cancelled = await _call(client, "submit_dataset_evaluation", {**evaluation, "request_id": "cancel"})
             stopped = await _call(client, "request_run_stop", {"run_id": cancelled["run_id"]})
             assert stopped["state"] == "cancelled" and stopped["stop_action"] == "cancelled_queued"

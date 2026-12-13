@@ -16,10 +16,11 @@ from huggingface_hub.errors import HFValidationError
 from pyarrow import ArrowException, parquet
 
 from .errors import ServiceError
-from .registry import Registry, _ID, _bounded_int, _json_bytes
+from .registry import Registry, _ID, _bounded_int, _json_bytes, _recipe_quantization
 
 
 def validate_sources(recipe, limits):
+    _recipe_quantization(recipe)
     for name in ("model_id", "train_dataset_id", "validation_dataset_id"):
         value = recipe.get(name)
         if (value is not None or name != "validation_dataset_id") and (

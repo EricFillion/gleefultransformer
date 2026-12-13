@@ -458,16 +458,16 @@ def assert_nf4_layers(model, linear4bit):
 
 
 @pytest.mark.parametrize("quantized", [False, True], ids=["lora", "nf4"])
-def test_chat_adapter_checkpoint_and_reload(quantized, chat_adapter_data, tmp_path, monkeypatch):
-    if quantized and (
-        not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False)
-    ):
-        pytest.skip("NF4 adapter round trip requires a CUDA GPU with BF16 support")
+def test_chat_adapter_checkpoint_and_reload(quantized, chat_adapter_data, tmp_path, monkeypatch, request):
     peft = pytest.importorskip("peft")
     quantization = None
     if quantized:
-        bitsandbytes = pytest.importorskip("bitsandbytes")
+        device_type = request.getfixturevalue("nf4_device").type
+        import bitsandbytes
+
         quantization = nf4_config()
+        if device_type == "cuda" and not torch.cuda.is_bf16_supported(including_emulation=False):
+            quantization = nf4_config(torch.float16)
     else:
         monkeypatch.setattr(
             "gleefultransformer._core.gleeful_tasks.gleeful_chat.get_device",
@@ -486,6 +486,10 @@ def test_chat_adapter_checkpoint_and_reload(quantized, chat_adapter_data, tmp_pa
     assert chat.model.get_input_embeddings().num_embeddings == 16
     if quantized:
         assert_nf4_layers(chat.model, bitsandbytes.nn.Linear4bit)
+        assert all(layer.weight.device.type == device_type for layer in chat.model.modules()
+                   if isinstance(layer, bitsandbytes.nn.Linear4bit))
+        if device_type == "mps":
+            assert chat.model.get_input_embeddings().weight.dtype == torch.bfloat16
     config = chat.model.peft_config["default"]
     assert (config.r, config.lora_alpha, config.use_rslora) == (4, 12, True)
     assert set(config.target_modules) == {"q_proj", "v_proj"}
@@ -590,7 +594,7 @@ def test_chat_rejects_adapter_overrides_and_unsupported_saved_quantization(chat_
         GleefulChat(model_name=export)
 
 
-def test_chat_nf4_requires_lora_and_cuda(chat_adapter_data, monkeypatch):
+def test_chat_nf4_requires_lora_and_accelerator(chat_adapter_data, monkeypatch):
     peft = pytest.importorskip("peft")
     base, _ = chat_adapter_data
     with pytest.raises(ValueError, match="(?i)lora"):

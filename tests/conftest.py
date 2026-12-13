@@ -4,6 +4,19 @@ import pytest
 
 from gleefultransformer import GleefulChat, GleefulEvalArgs, GleefulTrainArgs
 from tests.get_test_models import CHAT_MODEL_PATH
+from gleefultransformer._core.utils import get_device
+
+
+@pytest.fixture
+def nf4_device():
+    device = get_device()
+    if device.type not in ("mps", "cuda"):
+        pytest.skip("NF4 requires CUDA or Apple MPS")
+    pytest.importorskip("peft")
+    backend = pytest.importorskip("bitsandbytes")
+    if device.type not in backend.supported_torch_devices:
+        pytest.skip(f"bitsandbytes lacks a {device.type} backend")
+    return device
 
 
 def require_checkpoint(path):

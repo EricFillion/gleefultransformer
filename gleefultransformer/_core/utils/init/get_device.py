@@ -1,6 +1,7 @@
 import os
 
 import torch
+from accelerate.utils import parse_flag_from_env
 from torch import device
 
 from gleefultransformer._core.exceptions import GleefulDeviceError
@@ -8,6 +9,8 @@ from gleefultransformer._core.exceptions import GleefulDeviceError
 
 def get_device() -> device:
     try:
+        if parse_flag_from_env("ACCELERATE_USE_CPU"):
+            return torch.device("cpu")
         d = None
         if torch.backends.mps.is_available():
             if torch.backends.mps.is_built():

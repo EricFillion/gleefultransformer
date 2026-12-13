@@ -42,17 +42,22 @@ def _resolve_qlora_config(quantization, saved_quantization, device, precision):
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_use_double_quant=True,
-            bnb_4bit_compute_dtype=torch.bfloat16 if precision == "bf16" else torch.float16,
+            bnb_4bit_compute_dtype=torch.bfloat16 if precision == "bf16" or device.type == "mps" else torch.float16,
         )
     else:
         raise TypeError("quantization must be 'nf4' or a Transformers BitsAndBytesConfig.")
     if not config.load_in_4bit or config.load_in_8bit:
         raise ValueError("QLoRA requires a 4-bit BitsAndBytesConfig.")
-    if device.type != "cuda":
-        raise ValueError("GleefulChat QLoRA currently requires a CUDA GPU.")
+    if device.type not in ("cuda", "mps"):
+        raise ValueError("GleefulChat QLoRA requires a CUDA or Apple MPS device.")
     if not is_bitsandbytes_available():
         raise ImportError("QLoRA requires bitsandbytes. Install gleefultransformer[qlora].")
-    if config.bnb_4bit_compute_dtype == torch.bfloat16 and precision != "bf16":
+    if device.type == "mps":
+        from bitsandbytes import supported_torch_devices
+
+        if "mps" not in supported_torch_devices:
+            raise ValueError("Apple MPS QLoRA requires bitsandbytes with MPS support.")
+    if config.bnb_4bit_compute_dtype == torch.bfloat16 and device.type == "cuda" and precision != "bf16":
         raise ValueError("The QLoRA config uses BF16 compute, which this GPU does not support.")
     return config
 
@@ -131,7 +136,7 @@ def load_chat_adapter(
     model = get_model(
         model_name,
         trust_remote_code,
-        precision,
+        "bf16" if use_qlora and device.type == "mps" else precision,
         config=base_config,
         revision=revision,
         **load_options,
@@ -140,7 +145,13 @@ def load_chat_adapter(
         raise ValueError("The tokenizer has tokens outside the frozen base model's vocabulary.")
     model.config.pad_token_id = tokenizer.pad_token_id
 
-    if use_qlora:
+    if use_qlora and device.type == "mps":
+        # Keep unquantized frozen weights in BF16 instead of upcasting them to FP32.
+        model.requires_grad_(False)
+        if model.supports_gradient_checkpointing:
+            model.activation_checkpointing_enable(activation_checkpointing_kwargs={"use_reentrant": False})
+        model.config.use_cache = False
+    elif use_qlora:
         model = prepare_model_for_kbit_training(
             model, activation_checkpointing_kwargs={"use_reentrant": False}
         )

@@ -75,6 +75,16 @@ def test_training_defaults_and_epoch_recipes(workspace):
         registry.plan({**recipe, "epochs": 1, "max_steps": 2})
 
 
+def test_nf4_training_plan(workspace):
+    registry = Registry(workspace)
+    recipe = {"model_id": "small", "train_dataset_id": "train-set", "lora": {"rank": 4}}
+    settings = registry.plan({**recipe, "quantization": "nf4"})["settings"]
+    assert settings["quantization"] == "nf4" and settings["lora"] == {"rank": 4}
+    assert "quantization" not in registry.plan(recipe)["settings"]
+    with pytest.raises(ServiceError, match="supported quantization"):
+        registry.plan({**recipe, "quantization": "int8"})
+
+
 def test_model_cache_rechecks_file_stats_and_path_confinement(workspace, monkeypatch):
     model_dir = workspace / "tiny"
     original = registry_module._file_digest

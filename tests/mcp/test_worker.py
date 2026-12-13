@@ -12,7 +12,7 @@ from gleefultransformer.mcp.service import RunService
 from gleefultransformer.mcp import sources
 from gleefultransformer.mcp.store import RunStore
 from gleefultransformer.mcp.worker import _Worker
-from tests.test_gleeful_chat import make_chat_model, tokenizer
+from tests.test_gleeful_chat import chat_adapter_data, make_chat_model, tokenizer
 
 
 @pytest.mark.parametrize("adapter", [False, True])
@@ -86,6 +86,27 @@ def test_worker_stages_hub_inputs_and_exports(tmp_path, tokenizer, monkeypatch, 
     outcome = service.read_run(evaluation["run_id"])
     assert outcome["state"] == "succeeded", outcome
     assert math.isfinite(outcome["result"]["loss"])
+
+
+def test_worker_exports_nf4_adapter(tmp_path, chat_adapter_data, nf4_device):
+    base, data = chat_adapter_data
+    (tmp_path / "registry.json").write_text(json.dumps({
+        "models": [{"id": "base", "path": Path(base).name, "revision": "v1"}],
+        "datasets": [{"id": "train", "path": Path(data).name, "role": "train"}],
+    }))
+    service = RunService(tmp_path)
+    run = service.submit_finetune({
+        "model_id": "base", "train_dataset_id": "train", "max_steps": 1,
+        "quantization": "nf4", "lora": {"rank": 4, "target_modules": ["q_proj", "v_proj"]},
+    }, "nf4")
+    worker = _Worker(tmp_path, nf4_device)
+    assert worker.process_one()
+    trained = service.read_run(run["run_id"])
+    assert trained["state"] == "succeeded", trained
+    export = tmp_path / trained["result"]["export_path"]
+    assert (export / "adapter_model.safetensors").is_file()
+    config = json.loads((export / "config.json").read_text())["quantization_config"]
+    assert config["load_in_4bit"] and config["bnb_4bit_quant_type"] == "nf4"
 
 
 def test_worker_stops_after_an_optimizer_step(tmp_path, tokenizer, monkeypatch):

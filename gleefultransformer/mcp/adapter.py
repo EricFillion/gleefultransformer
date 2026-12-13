@@ -59,6 +59,7 @@ class Recipe(StrictInput):
     eval_steps: NonnegativeInt | None = None
     checkpoint_steps: NonnegativeInt | None = None
     lora: LoRARecipe | None = None
+    quantization: Literal["nf4"] | None = None
     model_source: ModelSource | None = None
     dataset_source: DatasetSource | None = None
 
@@ -197,7 +198,8 @@ def create_server(service: RunService) -> MCPServer:
         instructions=(
             "Reuse registered IDs when available. When the user names Hugging Face sources, provide "
             "model_source or dataset_source with IDs for the worker to download and register them in the workspace. "
-            "Set lora for adapter training. Submit once and poll by run ID, including during source preparation. "
+            "Set lora for adapter training, optionally with quantization=nf4. "
+            "Submit once and poll by run ID, including during source preparation. "
             "Evaluate the exported model on the same held-out split before comparing it."
         ),
     )
