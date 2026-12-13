@@ -15,7 +15,7 @@ SequenceLimit = Annotated[int, Field(ge=2, le=32768)]
 PositiveInt = Annotated[int, Field(ge=1)]
 NonnegativeInt = Annotated[int, Field(ge=0)]
 HubReference = Annotated[str, Field(min_length=1, max_length=256)]
-Operation = Literal["finetune", "evaluation", "reply"]
+Operation = Literal["finetune", "evaluation", "reply", "preflight"]
 Role = Literal["train", "validation", "test"]
 State = Literal[
     "queued", "running", "cancel_requested", "succeeded", "failed", "cancelled", "interrupted"
@@ -152,6 +152,69 @@ class FineTuneResult(BaseModel):
     validation: TrainingValidationReport | None = None
 
 
+class PreflightIssue(RunError):
+    severity: Literal["error", "warning"]
+
+
+class SequenceCheck(BaseModel):
+    max_sequence_tokens: int
+    over_limit: int
+
+
+class PreflightDataset(SequenceCheck):
+    dataset_id: str
+    sha256: str
+    rows: int
+    bytes: int
+    min_tokens: int
+    p95_tokens: int
+    max_tokens: int
+    total_tokens: int
+    smaller_limit: SequenceCheck | None = None
+
+
+class PreflightSettings(BaseModel):
+    max_sequence_tokens: int
+    max_steps: int
+    batch_size: int
+    gradient_accumulation_steps: int
+    effective_batch_size: int
+    eval_batch_size: int
+    training_precision: str
+    quantization: Literal["nf4"] | None = None
+
+
+class PreflightDisk(BaseModel):
+    free_bytes: int
+    minimum_dataset_bytes: int
+
+
+class PreflightProbe(BaseModel):
+    status: Literal["skipped", "passed", "failed"]
+    optimizer_steps: int = 0
+    training_loss: float | None = None
+    memory_metric: Literal["cuda_peak_allocated", "mps_sampled_driver_allocated"] | None = None
+    baseline_bytes: int | None = None
+    peak_bytes: int | None = None
+
+
+class PreflightReport(BaseModel):
+    ready: bool
+    device: str
+    device_name: str | None = None
+    device_memory_available_bytes: int | None = None
+    device_memory_capacity_bytes: int | None = None
+    model_revision: str | None = None
+    tokenizer_revision: str | None = None
+    settings: PreflightSettings | None = None
+    train: PreflightDataset | None = None
+    validation: PreflightDataset | None = None
+    overlapping_prompts: int | None = None
+    disk: PreflightDisk | None = None
+    issues: list[PreflightIssue]
+    probe: PreflightProbe
+
+
 class Reply(BaseModel):
     text: str
     model_revision: str
@@ -172,7 +235,7 @@ class RunSnapshot(BaseModel):
     progress: Progress
     metrics: dict[str, JsonValue]
     artifacts: dict[str, JsonValue]
-    result: FineTuneResult | EvaluationReport | Reply | None
+    result: FineTuneResult | EvaluationReport | Reply | PreflightReport | None
     error: RunError | None
     poll_after_ms: int | None
     stop_action: Literal["cancelled_queued", "requested", "already_requested", "already_terminal"] | None = None
@@ -199,6 +262,7 @@ def create_server(service: RunService) -> MCPServer:
             "Reuse registered IDs when available. When the user names Hugging Face sources, provide "
             "model_source or dataset_source with IDs for the worker to download and register them in the workspace. "
             "Set lora for adapter training, optionally with quantization=nf4. "
+            "Use gleeful_submit_preflight to check a fine-tuning recipe on the worker's device. "
             "Submit once and poll by run ID, including during source preparation. "
             "Evaluate the exported model on the same held-out split before comparing it."
         ),
@@ -228,6 +292,11 @@ def create_server(service: RunService) -> MCPServer:
             RunSnapshot, service.submit_finetune, recipe.model_dump(exclude_none=True),
             request_id,
         )
+
+    @server.tool()
+    def gleeful_submit_preflight(recipe: Recipe, request_id: Identifier, probe: bool = False) -> RunSnapshot:
+        """Enqueue recipe checks on the training worker. Opt in to one optimizer step with probe=true."""
+        return _result(RunSnapshot, service.submit_preflight, recipe.model_dump(exclude_none=True), request_id, probe)
 
     @server.tool()
     def gleeful_submit_dataset_evaluation(

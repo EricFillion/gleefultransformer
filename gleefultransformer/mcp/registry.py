@@ -58,6 +58,10 @@ def _json_bytes(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
+def user_prompt(messages):
+    return [" ".join(message["content"].split()) for message in messages if message["role"] == "user"]
+
+
 def _bounded_int(value, name, minimum, maximum, *, code="invalid_recipe"):
     if type(value) is not int or not minimum <= value <= maximum:
         raise ServiceError(code, f"{name} must be an integer from {minimum} to {maximum}.")
@@ -317,15 +321,19 @@ class Registry:
         model = self._pinned_model(model) if isinstance(model, dict) else self.model(model)
         return self._check_pinned_dataset(dataset, model, sequence_cap, require_assistant)
 
-    def _check_pinned_dataset(self, dataset, model, sequence_cap, require_assistant):
+    def _check_pinned_dataset(self, dataset, model, sequence_cap, require_assistant, *,
+                              detailed=False, prompts=None, check_cancel=None):
         cap = self._sequence_cap(model, sequence_cap)
         tokenizer, _, _ = _load_tokenizer(model["path"], model["sha256"])
         data_sha = hashlib.sha256()
         count = byte_count = total = longest = too_long = 0
         shortest = None
+        lengths = []
         try:
             with Path(dataset["path"]).open("rb") as handle:
                 for row_number in range(1, self.limits["max_dataset_rows"] + 2):
+                    if check_cancel is not None and row_number % 128 == 1:
+                        check_cancel()
                     row = handle.readline(self.limits["max_row_bytes"] + 1)
                     if not row:
                         break
@@ -350,6 +358,10 @@ class Registry:
                     shortest = size if shortest is None else min(shortest, size)
                     longest = max(longest, size)
                     too_long += size > cap
+                    if detailed:
+                        lengths.append(size)
+                    if prompts is not None and (prompt := user_prompt(messages)):
+                        prompts.add(hashlib.sha256(_json_bytes(prompt)).digest())
         except OSError as exc:
             raise ServiceError("asset_unavailable", "Could not read the registered dataset.") from exc
         if not count:
@@ -357,9 +369,19 @@ class Registry:
         actual = data_sha.hexdigest()
         if dataset.get("sha256", actual) != actual:
             raise ServiceError("asset_changed", "The dataset changed after it was recorded.")
-        return {"dataset_id": dataset["id"], "sha256": actual, "rows": count,
-                "bytes": byte_count, "min_tokens": shortest, "max_tokens": longest,
-                "total_tokens": total, "over_limit": too_long, "max_sequence_tokens": cap}
+        stats = {"dataset_id": dataset["id"], "sha256": actual, "rows": count,
+                 "bytes": byte_count, "min_tokens": shortest, "max_tokens": longest,
+                 "total_tokens": total, "over_limit": too_long, "max_sequence_tokens": cap}
+        if detailed:
+            lengths.sort()
+            stats["p95_tokens"] = lengths[(95 * count + 99) // 100 - 1]
+            if cap > 2:
+                smaller_limit = max(2, cap // 2)
+                stats["smaller_limit"] = {
+                    "max_sequence_tokens": smaller_limit,
+                    "over_limit": sum(length > smaller_limit for length in lengths),
+                }
+        return stats
 
     def _messages(self, row, row_number, require_assistant):
         try:
@@ -383,7 +405,7 @@ class Registry:
         return _bounded_int(min(4096, limit) if requested is None else requested,
                             "max_sequence_tokens", 2, limit)
 
-    def plan(self, recipe, *, model=None):
+    def plan(self, recipe, *, model=None, dataset_report=None, check_cancel=None):
         """Normalize a supervised or evaluation request and pin its inputs by content."""
         if not isinstance(recipe, dict):
             raise ServiceError("invalid_recipe", "A recipe must be an object.")
@@ -450,13 +472,23 @@ class Registry:
         if train is not None and validation is not None and train["sha256"] == validation["sha256"]:
             raise ServiceError("invalid_recipe", "Use a separate held-out dataset for validation.")
 
+        collect_overlap = dataset_report is not None and train is not None and validation is not None
+        prompts_by_split = {}
         for name, dataset in (("train", train), ("validation", validation)):
             if dataset is None:
                 continue
-            stats = self._check_pinned_dataset(dataset, model, settings["max_sequence_tokens"], name == "train")
-            if stats["over_limit"]:
+            prompts = prompts_by_split.setdefault(name, set()) if collect_overlap else None
+            stats = self._check_pinned_dataset(
+                dataset, model, settings["max_sequence_tokens"], name == "train",
+                detailed=dataset_report is not None, prompts=prompts, check_cancel=check_cancel,
+            )
+            if dataset_report is not None:
+                dataset_report[name] = stats
+            elif stats["over_limit"]:
                 raise ServiceError("sequence_limit", f"{stats['over_limit']} {name} rows exceed max_sequence_tokens.")
             dataset["row_count"] = stats["rows"]
+        if collect_overlap:
+            dataset_report["overlapping_prompts"] = len(prompts_by_split["train"] & prompts_by_split["validation"])
 
         if mode == "supervised":
             if max_steps is None:

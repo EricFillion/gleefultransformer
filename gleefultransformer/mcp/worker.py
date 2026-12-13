@@ -8,7 +8,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from tempfile import gettempdir
+from tempfile import TemporaryDirectory, gettempdir
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -16,10 +16,13 @@ import torch
 from filelock import FileLock, Timeout
 
 from gleefultransformer import CHATCallArgs, CHATTokArgs, GleefulChat, GleefulEvalArgs, GleefulTrainArgs
+from gleefultransformer._core.exceptions.gleeful_exceptions import GleefulChatError
+from gleefultransformer._core.trainer import resolve_training_precision
 from gleefultransformer._core.utils import get_device, get_precision
 
 from .errors import ServiceError
-from .registry import LIMITS, model_digest, tokenizer_digest
+from .preflight import ProbeMemory, check_device, check_weights, dataset_disk_report, device_profile
+from .registry import LIMITS, Registry, _recipe_quantization, model_digest, tokenizer_digest
 from .sources import prepare_sources
 from .store import RunStore
 
@@ -70,6 +73,26 @@ def _loss_report(loss) -> dict:
     return result
 
 
+def _probe_out_of_memory(exc):
+    while exc is not None:
+        if isinstance(exc, torch.OutOfMemoryError) or "out of memory" in str(exc).lower():
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def _train_args(settings, directory):
+    return GleefulTrainArgs(
+        out_dir=str(directory), run_name="training",
+        max_steps=settings["max_steps"],
+        bs=settings["batch_size"], eval_bs=settings["eval_batch_size"],
+        gas=settings["gradient_accumulation_steps"], lr=settings["learning_rate"],
+        precision=settings["precision"], seed=settings["seed"],
+        log_steps=settings["log_steps"], eval_steps=settings["eval_steps"],
+        checkpoint_steps=settings["checkpoint_steps"], save_best=settings["save_best"],
+    )
+
+
 class _Worker:
     def __init__(self, workspace: Path, device):
         self.workspace = workspace
@@ -92,7 +115,10 @@ class _Worker:
             except ServiceError:
                 continue
             if snapshot["state"] in {"cancelled", "failed", "interrupted"}:
-                self._discard_export(directory)
+                if snapshot["kind"] == "preflight":
+                    shutil.rmtree(directory)
+                else:
+                    self._discard_export(directory)
 
     @staticmethod
     def _discard_export(directory: Path):
@@ -124,7 +150,7 @@ class _Worker:
             raise ServiceError("snapshot_changed", "The registered snapshot no longer resolves inside the workspace.")
         return path
 
-    def _pin_dataset(self, record, destination: Path, limits):
+    def _pin_dataset(self, record, destination: Path, limits, *, sample_rows=None, check_cancel=None):
         source = self._local_path(record)
         max_bytes = limits.get("max_dataset_bytes", LIMITS["max_dataset_bytes"][0])
         max_row_bytes = limits.get("max_row_bytes", LIMITS["max_row_bytes"][0])
@@ -136,8 +162,11 @@ class _Worker:
                 if size > max_bytes or len(line) > max_row_bytes:
                     raise ServiceError("snapshot_changed", "A registered dataset no longer fits its limits.")
                 digest.update(line)
-                snapshot.write(line)
+                if sample_rows is None or row_count < sample_rows:
+                    snapshot.write(line)
                 row_count += bool(line.strip())
+                if check_cancel is not None and row_count % 128 == 0:
+                    check_cancel()
         if digest.hexdigest() != record["sha256"]:
             raise ServiceError("snapshot_changed", "A registered dataset has changed. Register the new revision.")
         return row_count
@@ -182,6 +211,17 @@ class _Worker:
         chat.precision_type = get_precision(self.device)
         if cache_reply:
             self._reply_model = (key, chat)
+        return chat
+
+    def _load_training_model(self, model, limits, settings):
+        quantization = settings.get("quantization")
+        chat = self._load_model(model, limits, lora=settings.get("lora"), quantization=quantization)
+        if quantization == "nf4":
+            config = getattr(chat.model.config, "quantization_config", None)
+            if not getattr(chat.model, "is_loaded_in_4bit", False) or getattr(config, "bnb_4bit_quant_type", None) != "nf4":
+                raise ServiceError("invalid_model", "NF4 training requires a bitsandbytes NF4 base.")
+        elif getattr(chat.model, "is_quantized", False):
+            raise ServiceError("invalid_model", "Quantized fine-tuning requires an explicit NF4 LoRA recipe.")
         return chat
 
     @staticmethod
@@ -239,15 +279,121 @@ class _Worker:
 
         return observe
 
-    def _finetune(self, run_id, payload, directory):
-        if "source_recipe" in payload:
-            recipe = payload["source_recipe"]
+    def _training_plan(self, run_id, recipe, exported_model, *, dataset_report=None):
+        if recipe.get("model_source") is not None or recipe.get("dataset_source") is not None:
             registry = prepare_sources(
                 self.workspace, recipe, lambda phase: self._phase(run_id, phase),
                 lambda: self._check_cancel(run_id),
             )
-            training = {key: value for key, value in recipe.items() if key not in {"model_source", "dataset_source"}}
-            payload = registry.plan(training, model=payload.get("exported_model"))
+        else:
+            registry = Registry(self.workspace)
+        if dataset_report is not None:
+            self._phase(run_id, "checking_inputs")
+        training = {key: value for key, value in recipe.items() if key not in {"model_source", "dataset_source"}}
+        return registry.plan(training, model=exported_model, dataset_report=dataset_report,
+                             check_cancel=lambda: self._check_cancel(run_id))
+
+    def _preflight(self, run_id, payload, directory):
+        recipe = payload["recipe"]
+        report = {**device_profile(self.device), "ready": False, "issues": [], "probe": {"status": "skipped"}}
+        issues = report["issues"]
+        self._phase(run_id, "checking_device")
+        try:
+            _recipe_quantization(recipe)
+            check_device(self.device, recipe)
+            plan = self._training_plan(run_id, recipe, payload.get("exported_model"), dataset_report=report)
+            model, settings = plan["model"], plan["settings"]
+            report.update(model_revision=model["revision"], tokenizer_revision=model["tokenizer_revision"])
+            report["settings"] = {
+                **settings,
+                "effective_batch_size": settings["batch_size"] * settings["gradient_accumulation_steps"],
+                "training_precision": resolve_training_precision(settings["precision"], self.device),
+            }
+            datasets = [report[role] for role in ("train", "validation") if role in report]
+            for dataset in datasets:
+                if dataset["over_limit"]:
+                    issue = ServiceError("sequence_limit", f"{dataset['over_limit']} rows in {dataset['dataset_id']} "
+                                         "exceed max_sequence_tokens.")
+                    issues.append({**issue.to_dict(), "severity": "error"})
+            if overlap := report.get("overlapping_prompts"):
+                issue = ServiceError("split_overlap", f"{overlap} distinct user prompts appear in both splits.")
+                issues.append({**issue.to_dict(), "severity": "warning"})
+
+            model_path = self._local_path(model)
+            adapter = (model_path / "adapter_config.json").is_file()
+            if adapter and model.get("adapter_base") is None:
+                raise ServiceError("invalid_model", "The adapter needs its pinned base checkpoint.")
+            check_weights(model_path, adapter=adapter)
+            if adapter:
+                check_weights(self._verified_model_path(model["adapter_base"], plan["limits"]), adapter=False)
+            disk = dataset_disk_report(self.artifacts, datasets, settings["max_sequence_tokens"])
+            report["disk"] = disk
+            if disk["free_bytes"] < disk["minimum_dataset_bytes"]:
+                raise ServiceError("insufficient_disk", "The workspace lacks space for copies of the training datasets "
+                                   "and their padded token files.", True)
+
+            if any(issue["severity"] == "error" for issue in issues):
+                return report
+            if payload["probe"]:
+                self._run_probe(run_id, plan, directory, report)
+        except ServiceError as exc:
+            issues.append({**exc.to_dict(), "severity": "error"})
+        else:
+            report["ready"] = True
+        return report
+
+    def _run_probe(self, run_id, plan, directory, report):
+        settings = plan["settings"]
+        self._phase(run_id, "probing_training")
+        probe = report["probe"]
+        probe["status"] = "failed"
+        memory = ProbeMemory(self.device)
+
+        def observe(event, fields):
+            memory.sample()
+            self._check_cancel(run_id)
+            probe["optimizer_steps"] = fields["current_step"]
+
+        try:
+            directory.mkdir()
+            with TemporaryDirectory(dir=directory) as scratch:
+                train_path = Path(scratch) / "train.jsonl"
+                self._pin_dataset(plan["train_dataset"], train_path, plan["limits"],
+                                  sample_rows=report["settings"]["effective_batch_size"],
+                                  check_cancel=lambda: self._check_cancel(run_id))
+                chat = self._load_training_model(plan["model"], plan["limits"], settings)
+                memory.sample()
+                args = _train_args({**settings, "max_steps": 1, "eval_steps": 0, "log_steps": 0,
+                                    "checkpoint_steps": 0}, scratch)
+                output = chat._train(str(train_path), args, "", observer=observe,
+                                     tok_args=CHATTokArgs(max_len=settings["max_sequence_tokens"]))
+                probe["training_loss"] = _metric(output.final_train_loss)
+                if probe.get("optimizer_steps") != 1 or probe["training_loss"] is None:
+                    raise ServiceError("probe_failed", "The probe did not complete one optimizer step with a finite loss.")
+                probe["status"] = "passed"
+        except ServiceError:
+            raise
+        except (GleefulChatError, ImportError, OSError, RuntimeError, ValueError) as exc:
+            _LOGGER.exception("Training preflight probe %s failed.", run_id)
+            if _probe_out_of_memory(exc):
+                suggestions = []
+                if settings["batch_size"] > 1:
+                    suggestions.append(f"batch_size={max(1, settings['batch_size'] // 2)}")
+                if smaller := report["train"].get("smaller_limit"):
+                    suggestions.append(f"max_sequence_tokens={smaller['max_sequence_tokens']} "
+                                       f"({smaller['over_limit']} training rows would exceed it)")
+                advice = f" Try {' or '.join(suggestions)}." if suggestions else " Try a smaller model."
+                raise ServiceError("device_out_of_memory", "The training probe ran out of memory." + advice) from exc
+            if "target modules" in str(exc).lower():
+                raise ServiceError("invalid_lora_targets", "PEFT could not resolve the requested LoRA target modules.") from exc
+            raise ServiceError("probe_failed", "The training probe failed. Inspect the local worker logs.") from exc
+        finally:
+            memory.sample()
+            probe.update(memory.report)
+
+    def _finetune(self, run_id, payload, directory):
+        if "source_recipe" in payload:
+            payload = self._training_plan(run_id, payload["source_recipe"], payload.get("exported_model"))
         model = payload["model"]
         settings = payload["settings"]
         limits = payload.get("limits", {})
@@ -264,24 +410,9 @@ class _Worker:
             provenance["input_model_revision"] = provenance.pop("model_revision")
 
         self._phase(run_id, "loading_model")
-        quantization = settings.get("quantization")
-        chat = self._load_model(model, limits, lora=settings.get("lora"), quantization=quantization)
-        if quantization == "nf4":
-            config = getattr(chat.model.config, "quantization_config", None)
-            if not getattr(chat.model, "is_loaded_in_4bit", False) or getattr(config, "bnb_4bit_quant_type", None) != "nf4":
-                raise ServiceError("invalid_model", "NF4 training requires a bitsandbytes NF4 base.")
-        elif getattr(chat.model, "is_quantized", False):
-            raise ServiceError("invalid_model", "Quantized fine-tuning requires an explicit NF4 LoRA recipe.")
+        chat = self._load_training_model(model, limits, settings)
         self._phase(run_id, "tokenizing")
-        args = GleefulTrainArgs(
-            out_dir=str(directory), run_name="training",
-            max_steps=settings["max_steps"],
-            bs=settings["batch_size"], eval_bs=settings["eval_batch_size"],
-            gas=settings["gradient_accumulation_steps"], lr=settings["learning_rate"],
-            precision=settings["precision"], seed=settings["seed"],
-            log_steps=settings["log_steps"], eval_steps=settings["eval_steps"],
-            checkpoint_steps=settings["checkpoint_steps"], save_best=settings["save_best"],
-        )
+        args = _train_args(settings, directory)
         output = chat._train(
             str(train_path), args, str(eval_path) if validation is not None else "",
             tok_args=CHATTokArgs(max_len=settings["max_sequence_tokens"]),
@@ -389,6 +520,10 @@ class _Worker:
             payload = job["payload"]
             if kind == "reply":
                 result, published = self._reply(run_id, payload), None
+            elif kind == "preflight":
+                if payload["probe"]:
+                    self._reply_model = None
+                result, published = self._preflight(run_id, payload, directory), None
             elif kind in {"finetune", "evaluation"}:
                 self._reply_model = None
                 directory.mkdir()
