@@ -1,6 +1,6 @@
 global-exclude *
 
-recursive-include gleefultransformer *.py
+recursive-include gleefultransformer *.py *.jinja
 
 include pyproject.toml
 include README.md

@@ -8,6 +8,7 @@ import pytest
 import torch
 from pyarrow import table, parquet
 
+from gleefultransformer.mcp.errors import ServiceError
 from gleefultransformer.mcp.service import RunService
 from gleefultransformer.mcp import sources
 from gleefultransformer.mcp.store import RunStore
@@ -91,6 +92,96 @@ def test_worker_stages_hub_inputs_and_exports(tmp_path, tokenizer, monkeypatch, 
     outcome = service.read_run(evaluation["run_id"])
     assert outcome["state"] == "succeeded", outcome
     assert math.isfinite(outcome["result"]["loss"])
+
+
+@pytest.mark.parametrize("adapter", [False, True])
+def test_worker_runs_and_reloads_local_custom_model_with_registry_opt_in(
+    tmp_path, tokenizer, monkeypatch, adapter,
+):
+    from transformers import dynamic_module_utils
+
+    if adapter:
+        pytest.importorskip("peft")
+    monkeypatch.setenv("ACCELERATE_USE_CPU", "true")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setattr(dynamic_module_utils, "HF_MODULES_CACHE", str(tmp_path / "modules"))
+    base = tmp_path / "base"
+    make_chat_model(tokenizer).save_pretrained(base)
+    tokenizer.save_pretrained(base)
+    (base / "modeling_local.py").write_text(
+        "from transformers import GPT2Config, GPT2LMHeadModel\n\n"
+        "class RegisteredConfig(GPT2Config):\n"
+        "    model_type = 'gleeful-local-test'\n\n"
+        "class RegisteredModel(GPT2LMHeadModel):\n"
+        "    config_class = RegisteredConfig\n",
+        encoding="utf-8",
+    )
+    config_path = base / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config.update(
+        model_type="gleeful-local-test",
+        architectures=["RegisteredModel"],
+        auto_map={
+            "AutoConfig": "modeling_local.RegisteredConfig",
+            "AutoModelForCausalLM": "modeling_local.RegisteredModel",
+        },
+    )
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    for name, user, answer in (("train", "hello", "world"), ("valid", "world", "hello")):
+        messages = [{"role": "user", "content": user}, {"role": "assistant", "content": answer}]
+        (tmp_path / f"{name}.jsonl").write_text(json.dumps({"messages": messages}) + "\n", encoding="utf-8")
+    registry_file = tmp_path / "registry.json"
+    model = {"id": "base", "path": "base", "revision": "v1"}
+    manifest = {
+        "models": [model],
+        "datasets": [
+            {"id": "train", "path": "train.jsonl", "role": "train"},
+            {"id": "valid", "path": "valid.jsonl", "role": "validation"},
+        ],
+    }
+    registry_file.write_text(json.dumps(manifest), encoding="utf-8")
+
+    service = RunService(tmp_path)
+    worker = _Worker(tmp_path, torch.device("cpu"))
+    recipe = {"model_id": "base", "train_dataset_id": "train", "max_steps": 1, "max_sequence_tokens": 8}
+    if adapter:
+        recipe["lora"] = {"target_modules": ["c_attn"]}
+
+    preflight = service.submit_preflight(recipe, "without-opt-in", probe=True)
+    assert worker.process_one()
+    result = service.read_run(preflight["run_id"])["result"]
+    assert not result["ready"] and result["probe"]["status"] == "skipped"
+    assert result["issues"]
+
+    model["trust_remote_code"] = "true"
+    registry_file.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ServiceError) as invalid:
+        service.registry
+    assert invalid.value.code == "invalid_registry"
+
+    model["trust_remote_code"] = True
+    registry_file.write_text(json.dumps(manifest), encoding="utf-8")
+    assert service.check_dataset("train", "base")["valid"]
+    run = service.submit_finetune(recipe, "with-opt-in")
+    assert worker.process_one()
+    trained = service.read_run(run["run_id"])
+    assert trained["state"] == "succeeded", trained
+    export = service.store.published_models()[0]
+    assert export["trust_remote_code"] is True
+    if adapter:
+        assert export["adapter_base"]["trust_remote_code"] is True
+
+    evaluation = service.submit_evaluation(export["model_id"], "valid", "reload")
+    assert worker.process_one()
+    evaluated = service.read_run(evaluation["run_id"])
+    assert evaluated["state"] == "succeeded", evaluated
+    assert math.isfinite(evaluated["result"]["loss"])
+
+    # Warm caches must not carry a previous approval into the default loading path.
+    del model["trust_remote_code"]
+    registry_file.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ServiceError):
+        service.check_dataset("train", "base")
 
 
 def test_worker_exports_nf4_adapter(tmp_path, chat_adapter_data, nf4_device):

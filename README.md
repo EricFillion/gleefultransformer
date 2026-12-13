@@ -31,7 +31,7 @@ the instructions at https://github.com/EricFillion/gleefultransformer
 ```python
 from gleefultransformer import CHATCallArgs, GleefulChat
 
-chat = GleefulChat(model_name="HuggingFaceTB/SmolLM2-360M-Instruct")
+chat = GleefulChat(model_name="HuggingFaceTB/SmolLM2-135M-Instruct")
 messages = [{"role": "user", "content": "Hi"}]
 args = CHATCallArgs(max_len=96, temp=0)
 

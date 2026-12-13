@@ -113,3 +113,23 @@ def test_model_cache_rechecks_file_stats_and_path_confinement(workspace, monkeyp
     extra.symlink_to(outside)
     with pytest.raises(ServiceError, match="inside the workspace"):
         model_digest(model_dir, workspace=workspace)
+
+
+
+@pytest.mark.parametrize("versioned", [False, True])
+def test_trusted_model_requires_local_code_references(workspace, versioned):
+    manifest = workspace / "registry.json"
+    registry = json.loads(manifest.read_text(encoding="utf-8"))
+    registry["models"][0]["trust_remote_code"] = True
+    manifest.write_text(json.dumps(registry), encoding="utf-8")
+    config_path = workspace / "tiny" / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["auto_map"] = {"AutoConfig": "other/repo--configuration.CustomConfig"}
+    if versioned:
+        versioned_path = config_path.with_name("config.5.0.0.json")
+        versioned_path.write_text(json.dumps(config), encoding="utf-8")
+        config = {"configuration_files": [versioned_path.name]}
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    with pytest.raises(ServiceError, match="reference code in their local snapshot"):
+        Registry(workspace).model("small")

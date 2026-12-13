@@ -7,7 +7,11 @@ import torch
 from transformers import AutoConfig, BitsAndBytesConfig
 from transformers.utils import is_bitsandbytes_available
 
-from gleefultransformer._core.utils.init.get_components import get_model, get_tokenizer
+from gleefultransformer._core.utils.init.get_components import (
+    get_model,
+    get_tokenizer,
+    is_inkling2_loop_checkpoint,
+)
 
 if TYPE_CHECKING:
     from peft import LoraConfig
@@ -130,7 +134,8 @@ def load_chat_adapter(
     )
     revision = revision or getattr(base_config, "_commit_hash", None)
     if getattr(base_config, "quantization_config", None):
-        raise ValueError("GleefulChat adapters require an unquantized base checkpoint.")
+        if not is_inkling2_loop_checkpoint(base_config) or use_qlora:
+            raise ValueError("GleefulChat adapters require an unquantized base checkpoint.")
 
     tokenizer = get_tokenizer(model_name, tokenizer_path, trust_remote_code, revision=revision)
     model = get_model(
@@ -160,5 +165,10 @@ def load_chat_adapter(
             model, adapter_path, is_trainable=True, config=peft_config
         )
     else:
+        if peft_config.target_modules is None and peft_config.target_parameters is None:
+            if model.config.model_type == "inkling2_loop_text":
+                peft_config.target_modules = {"q_proj.linear", "v_proj.linear"}
+            elif model.config.model_type == "nanbeige":
+                peft_config.target_modules = {"q_proj", "v_proj"}
         model = get_peft_model(model, peft_config, revision=revision)
     return model.config, tokenizer, model

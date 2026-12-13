@@ -1,0 +1,1 @@
+{%- for message in messages -%}{%- if message.content is not string -%}{{- raise_exception('Inkling text completion requires string content.') -}}{%- endif -%}{{- message.content -}}{%- if message.role == 'assistant' -%}{{- eos_token -}}{%- endif -%}{%- endfor -%}

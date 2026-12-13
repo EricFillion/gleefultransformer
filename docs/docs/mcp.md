@@ -13,7 +13,7 @@ mkdir -p "$GLEEFUL_WORKSPACE"/models "$GLEEFUL_WORKSPACE"/data
 
 To let the worker download and register the model and dataset, [connect the client](#connect) and [submit Hugging Face sources](#fine-tune-from-hugging-face-sources). To register files you already have, use the manual example below.
 
-Place a complete local causal model checkpoint with a chat template under the workspace. Use an unquantized checkpoint for supervised fine-tuning. The following command downloads one pinned snapshot and selects the files the Transformers loader needs. [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/main/en/guides/cli) · [SmolLM2-135M-Instruct snapshot](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/12fd25f77366fa6b3b4b768ec3050bf629380bac)
+Place a complete local causal model checkpoint under the workspace. Use its chat template for conversation datasets. Inkling 2 Mini Base uses Gleeful's text completion template and loads its packed expert weights as trainable floating-point weights. The following command downloads one pinned snapshot and selects the files the Transformers loader needs. [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/main/en/guides/cli) · [SmolLM2-135M-Instruct snapshot](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/12fd25f77366fa6b3b4b768ec3050bf629380bac)
 
 ```sh
 hf download HuggingFaceTB/SmolLM2-135M-Instruct \
@@ -61,6 +61,21 @@ JSONL
 ```
 
 Keep model and dataset contents fixed under their registered IDs. When you replace a snapshot or split, give it a new ID. The server reads updated registry entries on the next tool call.
+
+### Models that require custom code
+
+A workspace operator can set `"trust_remote_code": true` on an individual model in `registry.json`. Review the checkpoint's Python files and stage the complete pinned snapshot, including its model code, under the workspace first. Give each custom-code snapshot a distinct directory name so Transformers can keep its cached Python modules separate. For example, this local entry enables Nanbeige4.3-3B.
+
+```json
+{
+  "id": "nanbeige4-3-3b",
+  "path": "models/nanbeige4-3-3b",
+  "revision": "2840e39d4ab71e0b7fc34c9ee2b3acfcae134a12",
+  "trust_remote_code": true
+}
+```
+
+Use that registered ID in MCP calls. The flag defaults to `false`. It is a local registry setting and cannot be set in a tool recipe or a Hugging Face source request. The checkpoint’s auto-class references must point to code in its local snapshot. Opted-in code runs with the server or worker's permissions. Queued jobs and exports carry the approval for their pinned inputs.
 
 ## Connect
 
@@ -113,7 +128,7 @@ After connecting the server and worker, you can ask your assistant to fine-tune 
 }
 ```
 
-Install `gleefultransformer[qlora]` in the worker environment to enable LoRA. The default LoRA targets come from PEFT. Supply `target_modules` to choose the model modules explicitly. Add `"quantization": "nf4"` to the recipe alongside `lora` to load the base with bitsandbytes NF4 on CUDA or Apple Silicon running macOS 14 or later with MPS. On MPS the worker uses BF16 compute and keeps frozen floating-point weights in BF16. The memory requirement depends on which layers bitsandbytes can quantize.
+Install `gleefultransformer[qlora]` in the worker environment to enable LoRA. Inkling 2 Mini Base defaults to `q_proj.linear` and `v_proj.linear`. Nanbeige4.3-3B defaults to `q_proj` and `v_proj`. Other models use PEFT defaults. Supply `target_modules` to choose the model modules explicitly. Add `"quantization": "nf4"` to the recipe alongside `lora` to load the base with bitsandbytes NF4 on CUDA or Apple Silicon running macOS 14 or later with MPS. On MPS the worker uses BF16 compute and keeps frozen floating-point weights in BF16. The memory requirement depends on which layers bitsandbytes can quantize.
 
 The worker exports the adapter and keeps a reference to the pinned base checkpoint so the export can be evaluated or used for replies.
 
@@ -203,6 +218,6 @@ By default, a workspace allows 10,000 optimizer steps, 128 MiB and 100,000 rows 
 
 Batch size and gradient accumulation default to one. Set `batch_size`, `eval_batch_size`, and `gradient_accumulation_steps` in the recipe to tune them. An attached validation dataset is evaluated at the end by default. Set `eval_steps` for periodic evaluation or `0` to disable it. Set `checkpoint_steps` to save intermediate checkpoints. Loss logging defaults to roughly 100 updates for long runs, and `log_steps` sets the precise cadence.
 
-A workspace accepts up to 32 queued runs. `gleeful_reply_to_messages` accepts up to 512 requested new tokens and only starts when the workspace worker has no queued or running jobs. Generation also respects the model's remaining context. The server waits up to 30 seconds for a reply.
+A workspace accepts up to 32 queued runs. `gleeful_reply_to_messages` accepts up to 512 requested new tokens and only starts when the workspace worker has no queued or running jobs. Generation also respects the model's remaining context. The server waits up to 30 seconds by default. For checkpoints that take longer to load, set `limits.reply_timeout_seconds` in `registry.json` to a value up to 120 seconds.
 
 Use the [Python training guide](chat/train.md) for custom memory management or checkpoint resume.

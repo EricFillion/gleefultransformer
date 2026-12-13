@@ -22,7 +22,7 @@ from gleefultransformer._core.utils import get_device, get_precision
 
 from .errors import ServiceError
 from .preflight import ProbeMemory, check_device, check_weights, dataset_disk_report, device_profile
-from .registry import LIMITS, Registry, _recipe_quantization, model_digest, tokenizer_digest
+from .registry import LIMITS, Registry, _recipe_quantization, check_model_code_references, model_digest, tokenizer_digest
 from .sources import prepare_sources
 from .store import RunStore
 
@@ -193,7 +193,12 @@ class _Worker:
             config = json.loads(adapter_config.read_text(encoding="utf-8"))
             if config.get("base_model_name_or_path") != str(base_path):
                 raise ServiceError("snapshot_changed", "The adapter no longer refers to its pinned local base.")
-        key = (source, record["sha256"])
+        trust_remote_code = (base_record or record).get("trust_remote_code") is True
+        if trust_remote_code:
+            check_model_code_references(source)
+            if base_record is not None:
+                check_model_code_references(base_path)
+        key = (source, record["sha256"], trust_remote_code)
         if cache_reply and self._reply_model is not None and self._reply_model[0] == key:
             return self._reply_model[1]
         self._reply_model = None
@@ -206,7 +211,7 @@ class _Worker:
             adapter = LoraConfig(r=lora.get("rank", 8), lora_alpha=lora.get("alpha", 16),
                                  target_modules=lora.get("target_modules"))
         chat = GleefulChat(model_name=str(source) if adapter is not None or base_record is not None else source,
-                           trust_remote_code=False, adapter=adapter, quantization=quantization)
+                           trust_remote_code=trust_remote_code, adapter=adapter, quantization=quantization)
         chat.device = self.device
         chat.precision_type = get_precision(self.device)
         if cache_reply:

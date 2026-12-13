@@ -10,7 +10,6 @@ from .sources import validate_sources
 from .store import RunStore
 
 _TERMINAL = {"succeeded", "failed", "cancelled", "interrupted"}
-_REPLY_TIMEOUT_SECONDS = 30
 
 
 def _public_model(record):
@@ -174,17 +173,18 @@ class RunService:
         model = self._model(model_id)
         if "reply" not in _public_model(model)["capabilities"]:
             raise ServiceError("invalid_model", "The selected model does not permit replies.")
+        limits = self.registry.limits
         snapshot = self.store.submit(
             "reply", uuid4().hex, {
                 "model_id": model_id,
                 "model": model,
                 "messages": messages,
                 "max_new_tokens": max_new_tokens,
-                "limits": self.registry.limits,
+                "limits": limits,
             }, idle_only=True,
         )
         run_id = snapshot["run_id"]
-        deadline = time.monotonic() + _REPLY_TIMEOUT_SECONDS
+        deadline = time.monotonic() + limits["reply_timeout_seconds"]
         while snapshot["state"] not in _TERMINAL and time.monotonic() < deadline:
             time.sleep(0.1)
             snapshot = self.store.read(run_id)
