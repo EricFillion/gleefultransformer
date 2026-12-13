@@ -118,6 +118,19 @@ class RunService:
             "finetune", request_id, {"model_id": model_id, **plan}, request_payload=recipe
         )
 
+    def submit_preflight(self, recipe, request_id, probe=False):
+        request = {"recipe": recipe, "probe": probe}
+        previous = self.store.lookup_request("preflight", request_id, request)
+        if previous is not None:
+            return previous
+        exported_model = self._exported_model(recipe["model_id"])
+        if recipe.get("model_source") is not None or recipe.get("dataset_source") is not None:
+            validate_sources(recipe, self.registry.limits)
+            if recipe.get("model_source") is not None and exported_model is not None:
+                raise ServiceError("invalid_recipe", "The source ID is already used by an exported model.")
+        return self.store.submit("preflight", request_id, {**request, "exported_model": exported_model},
+                                 request_payload=request)
+
     def submit_evaluation(self, model_id, dataset_id, request_id, *, max_sequence_tokens=None, eval_batch_size=1):
         request = {
             "model_id": model_id,

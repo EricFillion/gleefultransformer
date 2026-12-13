@@ -119,6 +119,33 @@ The worker exports the adapter and keeps a reference to the pinned base checkpoi
 
 Choose Parquet or JSONL files that contain chat `messages` or prompt and response columns. The default columns are `prompt` and `text`. Set `prompt_column` and `response_column` for other names. The worker assigns distinct user prompts to the requested splits and checks sequence length against the model's chat template before training. Set `revision` on either source to select a specific commit. Models, raw data, converted splits, and the Hub cache go under the worker's workspace.
 
+## Check a recipe before training
+
+Submit the same recipe you plan to train with to `gleeful_submit_preflight`. The tool returns a run ID. Poll it with `gleeful_read_run_snapshot` and use `result.ready` to decide whether the recipe passed. A preflight run can complete successfully and report issues that prevent training. Check `result.issues` for details. Reuse the same request ID when retrying an identical preflight. Use a new ID after changing the recipe or enabling the probe.
+
+```json
+{
+  "recipe": {
+    "model_id": "smollm2-v1",
+    "train_dataset_id": "train-v1",
+    "validation_dataset_id": "valid-v1",
+    "max_steps": 32,
+    "max_sequence_tokens": 128,
+    "lora": {"rank": 8, "alpha": 16},
+    "quantization": "nf4"
+  },
+  "request_id": "smollm2-check-v1"
+}
+```
+
+The workspace worker checks its own device, the model files, the workspace disk, and the training and validation splits. On CUDA and Apple Silicon the NF4 check runs a small bitsandbytes operation. For a CPU worker, omit NF4. Dataset results include the longest example, the 95th percentile, the number of rows over the sequence limit, and how many would exceed half the proposed limit. A repeated user prompt across splits raises a warning. The reported disk minimum covers raw dataset copies and padded token files. Allow additional space for caches, exports, and checkpoints.
+
+For recipes with Hugging Face sources, preflight stages the source files and registers the inputs using the same workflow as training. The worker downloads inputs that are missing and checks the destination against known download sizes first. You can then submit the training recipe using just the registered IDs to reuse the revisions that passed preflight. For local registered inputs, the quick checks read model files for verification and validate the tokenizer without loading the checkpoint onto the training device.
+
+Set `"probe": true` alongside `recipe` and `request_id` to load the model and run one optimizer step with the same batch size, gradient accumulation, and padded sequence length. The probe exercises the actual model and LoRA targets. It uses up to one effective batch from the training split and removes its temporary training files. The probe runs without validation, checkpoints, or publication. CUDA reports the allocator peak. MPS reports its recommended working set as capacity and the largest driver allocation sampled around model loading and training as the probe peak. Memory for later steps, evaluation, and export can be higher. If the probe runs out of memory, try its suggested recipe adjustments and check the dataset counts before lowering the sequence limit.
+
+A `queued` snapshot means the preflight is waiting for the workspace worker to claim it. Use `gleeful_find_experiment_runs` to see whether another run is active and confirm that the worker is running if the queue stops moving.
+
 ## Run a fine-tuning experiment
 
 The following JSON objects are tool arguments. Your MCP client handles the tool calls.
