@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from contextlib import ExitStack
 from fnmatch import fnmatchcase
 from glob import escape
@@ -16,7 +17,7 @@ from huggingface_hub.errors import HFValidationError
 from pyarrow import ArrowException, parquet
 
 from .errors import ServiceError
-from .registry import Registry, _ID, _bounded_int, _json_bytes, _recipe_quantization
+from .registry import Registry, _ID, _bounded_int, _json_bytes, _recipe_quantization, user_prompt
 
 
 def validate_sources(recipe, limits):
@@ -60,9 +61,14 @@ def _repo(source, kind):
     return info.sha, files
 
 
-def _download(workspace, source, kind, revision, files, destination):
+def _download(workspace, source, kind, revision, files, destination, sizes):
     paths = [_location(workspace, destination, name) for name in files]
     destination.mkdir(parents=True, exist_ok=True)
+    missing_bytes = sum(sizes[name] or 0 for name, path in zip(files, paths, strict=True) if not path.is_file())
+    free_bytes = shutil.disk_usage(destination).free
+    if missing_bytes > free_bytes:
+        raise ServiceError("insufficient_disk", f"The {kind} download needs at least {missing_bytes} bytes, "
+                           f"but its destination has {free_bytes} bytes free.", True)
     cache = _location(workspace, "cache", "hub")
     snapshot_download(
         source["repo_id"], repo_type=kind, revision=revision, allow_patterns=[escape(name) for name in files],
@@ -102,7 +108,7 @@ def _model(workspace, document, recipe, limits, phase):
     })
     if not all(_location(workspace, destination, name).is_file() for name in selected):
         phase("downloading_model")
-        _download(workspace, source, "model", revision, selected, destination)
+        _download(workspace, source, "model", revision, selected, destination, files)
 
 
 def _source_rows(root, files, source):
@@ -148,7 +154,7 @@ def _write_splits(source_root, files, source, outputs, registry, check_cancel):
                 messages = registry._messages(line, index + 1, require_assistant=True)
             except ServiceError:
                 continue
-            prompt = [" ".join(msg["content"].split()) for msg in messages if msg["role"] == "user"]
+            prompt = user_prompt(messages)
             key = hashlib.sha256(_json_bytes(prompt)).digest()
             if not prompt or key in seen:
                 continue
@@ -185,7 +191,7 @@ def _datasets(workspace, document, recipe, registry, phase, check_cancel):
         return
     if not all(_location(workspace, raw, name).is_file() for name in files):
         phase("downloading_dataset")
-        _download(workspace, source, "dataset", revision, files, raw)
+        _download(workspace, source, "dataset", revision, files, raw, available)
     phase("converting_dataset")
     split_dir.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=split_dir.parent) as temporary:

@@ -60,10 +60,15 @@ def test_worker_stages_hub_inputs_and_exports(tmp_path, tokenizer, monkeypatch, 
     }
     if adapter:
         recipe["lora"] = {"target_modules": ["c_attn"]}
+    worker = _Worker(workspace, torch.device("cpu"))
+    preflight = service.submit_preflight(recipe, "preflight")
+    assert service.find_models()["items"] == []
+    assert worker.process_one()
+    checked = service.read_run(preflight["run_id"])
+    assert checked["result"]["ready"] and checked["result"]["overlapping_prompts"] == 0
+    assert checked["result"]["train"]["rows"] == 2 and checked["result"]["probe"]["status"] == "skipped"
     run = service.submit_finetune(recipe, "first")
     assert service.submit_finetune(recipe, "first")["run_id"] == run["run_id"]
-    assert service.find_models()["items"] == []
-    worker = _Worker(workspace, torch.device("cpu"))
     assert worker.process_one()
     trained = service.read_run(run["run_id"])
     assert trained["state"] == "succeeded", trained
@@ -95,11 +100,20 @@ def test_worker_exports_nf4_adapter(tmp_path, chat_adapter_data, nf4_device):
         "datasets": [{"id": "train", "path": Path(data).name, "role": "train"}],
     }))
     service = RunService(tmp_path)
-    run = service.submit_finetune({
+    recipe = {
         "model_id": "base", "train_dataset_id": "train", "max_steps": 1,
         "quantization": "nf4", "lora": {"rank": 4, "target_modules": ["q_proj", "v_proj"]},
-    }, "nf4")
+    }
     worker = _Worker(tmp_path, nf4_device)
+    preflight = service.submit_preflight(recipe, "nf4-check", probe=True)
+    assert worker.process_one()
+    check = service.read_run(preflight["run_id"])
+    assert check["state"] == "succeeded" and check["result"]["ready"], check
+    probe = check["result"]["probe"]
+    assert probe["status"] == "passed" and probe["optimizer_steps"] == 1
+    assert probe["peak_bytes"] >= probe["baseline_bytes"] and probe["peak_bytes"] > 0
+    assert service.find_models()["items"][0]["model_id"] == "base"
+    run = service.submit_finetune(recipe, "nf4")
     assert worker.process_one()
     trained = service.read_run(run["run_id"])
     assert trained["state"] == "succeeded", trained

@@ -96,7 +96,7 @@ def test_real_stdio_training_reconnect_evaluate_and_reply(workspace):
         # Exercise the contract over stdio before a worker is started.
         async with mcp.Client(parameters) as client:
             catalog = await client.list_tools()
-            assert len(catalog.tools) == 9 and all(tool.output_schema for tool in catalog.tools)
+            assert len(catalog.tools) == 10 and all(tool.output_schema for tool in catalog.tools)
             profiles = await _call(client, "find_model_profiles", {})
             assert profiles["items"][0]["model_id"] == "base"
             assert str(workspace) not in json.dumps(profiles)
@@ -162,6 +162,63 @@ def test_real_stdio_training_reconnect_evaluate_and_reply(workspace):
                         "max_new_tokens": 2,
                     })
                     assert isinstance(result["text"], str) and result["model_revision"]
+            finally:
+                worker.terminate()
+                try:
+                    worker.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait()
+
+    asyncio.run(scenario())
+
+
+def test_preflight_over_stdio(workspace):
+    async def scenario():
+        parameters = mcp.StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "gleefultransformer.mcp", "serve", "--workspace", str(workspace)],
+        )
+        recipe = {"model_id": "base", "train_dataset_id": "train", "validation_dataset_id": "valid",
+                  "max_steps": 4, "max_sequence_tokens": 16, "batch_size": 1, "gradient_accumulation_steps": 2}
+        with (workspace / "worker.log").open("wb") as logs:
+            worker = _worker(workspace, logs)
+            try:
+                async with mcp.Client(parameters) as client:
+                    request = {"recipe": recipe, "request_id": "check", "probe": True}
+                    run = await _call(client, "submit_preflight", request)
+                    retry = await _call(client, "submit_preflight", request)
+                    assert run["run_id"] == retry["run_id"]
+                    await _call(client, "submit_preflight", {**request, "probe": False}, error="request_id_conflict")
+
+                    result = (await _wait(client, run["run_id"]))["result"]
+                    assert result["ready"] and result["device"] == "cpu"
+                    assert result["settings"]["max_steps"] == 4 and result["settings"]["effective_batch_size"] == 2
+                    assert result["train"]["p95_tokens"] == result["train"]["max_tokens"]
+                    assert result["overlapping_prompts"] == 1
+                    assert [(issue["code"], issue["severity"]) for issue in result["issues"]] == [
+                        ("split_overlap", "warning"),
+                    ]
+                    assert result["probe"]["status"] == "passed"
+                    assert result["probe"]["optimizer_steps"] == 1 and math.isfinite(result["probe"]["training_loss"])
+                    assert len(list((workspace / ".gleeful/artifacts" / run["run_id"]).iterdir())) == 0
+                    assert len((await _call(client, "find_model_profiles", {}))["items"]) == 1
+
+                    for request_id, overrides, issue_code in (
+                        ("too-long", {"max_sequence_tokens": 2}, "sequence_limit"),
+                        ("cpu-nf4", {"quantization": "nf4", "lora": {}}, "unsupported_device"),
+                        ("bad-data", {"train_dataset_id": "bad"}, "invalid_dataset"),
+                    ):
+                        run = await _call(client, "submit_preflight", {
+                            "recipe": {**recipe, **overrides}, "request_id": request_id, "probe": True,
+                        })
+                        blocked = (await _wait(client, run["run_id"]))["result"]
+                        assert not blocked["ready"] and blocked["probe"]["status"] == "skipped"
+                        assert issue_code in {issue["code"] for issue in blocked["issues"]}
+                        if request_id == "too-long":
+                            assert blocked["train"]["over_limit"] == 1
+                    history = await _call(client, "find_experiment_runs", {"kind": "preflight"})
+                    assert len(history["items"]) == 4
             finally:
                 worker.terminate()
                 try:
