@@ -13,7 +13,6 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 import torch
-from accelerate.utils import parse_flag_from_env
 from filelock import FileLock, Timeout
 
 from gleefultransformer import CHATCallArgs, CHATTokArgs, GleefulChat, GleefulEvalArgs, GleefulTrainArgs
@@ -35,8 +34,6 @@ class _Cancelled(Exception):
 def _device():
     if int(os.environ.get("WORLD_SIZE", "1")) != 1:
         raise ServiceError("invalid_worker_configuration", "Start the MCP worker as a single process.")
-    if parse_flag_from_env("ACCELERATE_USE_CPU"):
-        return torch.device("cpu")
     return get_device()
 
 
@@ -156,7 +153,7 @@ class _Worker:
             raise ServiceError("snapshot_changed", "A registered model has changed. Register the new revision.")
         return source
 
-    def _load_model(self, record, limits, *, cache_reply=False, lora=None):
+    def _load_model(self, record, limits, *, cache_reply=False, lora=None, quantization=None):
         source = self._verified_model_path(record, limits)
         adapter_config = source / "adapter_config.json"
         base_record = record.get("adapter_base")
@@ -180,7 +177,7 @@ class _Worker:
             adapter = LoraConfig(r=lora.get("rank", 8), lora_alpha=lora.get("alpha", 16),
                                  target_modules=lora.get("target_modules"))
         chat = GleefulChat(model_name=str(source) if adapter is not None or base_record is not None else source,
-                           trust_remote_code=False, adapter=adapter)
+                           trust_remote_code=False, adapter=adapter, quantization=quantization)
         chat.device = self.device
         chat.precision_type = get_precision(self.device)
         if cache_reply:
@@ -267,9 +264,14 @@ class _Worker:
             provenance["input_model_revision"] = provenance.pop("model_revision")
 
         self._phase(run_id, "loading_model")
-        chat = self._load_model(model, limits, lora=settings.get("lora"))
-        if getattr(chat.model, "is_quantized", False):
-            raise ServiceError("invalid_model", "Fine-tuning requires an unquantized model.")
+        quantization = settings.get("quantization")
+        chat = self._load_model(model, limits, lora=settings.get("lora"), quantization=quantization)
+        if quantization == "nf4":
+            config = getattr(chat.model.config, "quantization_config", None)
+            if not getattr(chat.model, "is_loaded_in_4bit", False) or getattr(config, "bnb_4bit_quant_type", None) != "nf4":
+                raise ServiceError("invalid_model", "NF4 training requires a bitsandbytes NF4 base.")
+        elif getattr(chat.model, "is_quantized", False):
+            raise ServiceError("invalid_model", "Quantized fine-tuning requires an explicit NF4 LoRA recipe.")
         self._phase(run_id, "tokenizing")
         args = GleefulTrainArgs(
             out_dir=str(directory), run_name="training",

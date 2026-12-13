@@ -67,7 +67,7 @@ chat.train(
 
 ## LoRA and QLoRA
 
-LoRA and QLoRA train an adapter on a frozen base. Start with an unquantized chat checkpoint such as SmolLM2. From the checkout, run `python -m pip install '.[qlora]'` for either mode. The extra installs PEFT and includes bitsandbytes on Linux and Windows. Pass a `LoraConfig` as `adapter`.
+LoRA and QLoRA train an adapter on a frozen base. Start with an unquantized chat checkpoint such as SmolLM2. From the checkout, run `python -m pip install '.[qlora]'` for either mode. The extra installs PEFT and includes bitsandbytes on Linux, Windows, and Apple Silicon Macs. Pass a `LoraConfig` as `adapter`.
 
 ```python
 from peft import LoraConfig, TaskType
@@ -85,7 +85,7 @@ adapter = LoraConfig(
 chat = GleefulChat(model_name=model_name, adapter=adapter)
 ```
 
-For CUDA QLoRA, pass `quantization="nf4"` to use 4-bit NF4 with double quantization. The preset uses native BF16 compute when available and FP16 otherwise. For LoRA, omit `quantization` or leave it set to `None`. [PEFT LoRA configuration](https://huggingface.co/docs/peft/en/package_reference/lora) · [Transformers bitsandbytes configuration](https://huggingface.co/docs/transformers/en/quantization/bitsandbytes)
+Pass `quantization="nf4"` to use 4-bit NF4 with double quantization on CUDA or Apple Silicon running macOS 14 or later with MPS. The preset uses BF16 compute on MPS, and native BF16 or FP16 on CUDA. On MPS, frozen floating-point layers load in BF16. Memory usage depends on which layers bitsandbytes can quantize. For LoRA, omit `quantization` or leave it set to `None`. [PEFT LoRA configuration](https://huggingface.co/docs/peft/en/package_reference/lora) · [Transformers bitsandbytes configuration](https://huggingface.co/docs/transformers/en/quantization/bitsandbytes)
 
 ```python
 chat = GleefulChat(model_name=model_name, adapter=adapter, quantization="nf4")

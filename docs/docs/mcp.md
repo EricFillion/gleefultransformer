@@ -113,7 +113,9 @@ After connecting the server and worker, you can ask your assistant to fine-tune 
 }
 ```
 
-Install `gleefultransformer[qlora]` in the worker environment to enable LoRA. The default LoRA targets come from PEFT. Supply `target_modules` to choose the model modules explicitly. The worker exports the adapter and keeps a reference to the pinned base checkpoint so the export can be evaluated or used for replies.
+Install `gleefultransformer[qlora]` in the worker environment to enable LoRA. The default LoRA targets come from PEFT. Supply `target_modules` to choose the model modules explicitly. Add `"quantization": "nf4"` to the recipe alongside `lora` to load the base with bitsandbytes NF4 on CUDA or Apple Silicon running macOS 14 or later with MPS. On MPS the worker uses BF16 compute and keeps frozen floating-point weights in BF16. The memory requirement depends on which layers bitsandbytes can quantize.
+
+The worker exports the adapter and keeps a reference to the pinned base checkpoint so the export can be evaluated or used for replies.
 
 Choose Parquet or JSONL files that contain chat `messages` or prompt and response columns. The default columns are `prompt` and `text`. Set `prompt_column` and `response_column` for other names. The worker assigns distinct user prompts to the requested splits and checks sequence length against the model's chat template before training. Set `revision` on either source to select a specific commit. Models, raw data, converted splits, and the Hub cache go under the worker's workspace.
 
@@ -176,4 +178,4 @@ Batch size and gradient accumulation default to one. Set `batch_size`, `eval_bat
 
 A workspace accepts up to 32 queued runs. `gleeful_reply_to_messages` accepts up to 512 requested new tokens and only starts when the workspace worker has no queued or running jobs. Generation also respects the model's remaining context. The server waits up to 30 seconds for a reply.
 
-Use the [Python training guide](chat/train.md) for QLoRA, custom memory management, or checkpoint resume.
+Use the [Python training guide](chat/train.md) for custom memory management or checkpoint resume.

@@ -40,8 +40,18 @@ LIMITS = {
 _COMMON_FIELDS = {"mode", "model_id", "validation_dataset_id", "max_sequence_tokens"}
 _TRAIN_FIELDS = {
     "train_dataset_id", "max_steps", "epochs", "batch_size", "eval_batch_size",
-    "gradient_accumulation_steps", "eval_steps", "checkpoint_steps", "log_steps", "lora",
+    "gradient_accumulation_steps", "eval_steps", "checkpoint_steps", "log_steps", "lora", "quantization",
 }
+
+
+def _recipe_quantization(recipe):
+    quantization = recipe.get("quantization")
+    if quantization is not None:
+        if quantization != "nf4":
+            raise ServiceError("invalid_recipe", "The supported quantization preset is nf4.")
+        if recipe.get("lora") is None:
+            raise ServiceError("invalid_recipe", "NF4 quantization requires a LoRA recipe.")
+    return quantization
 
 
 def _json_bytes(value):
@@ -408,6 +418,9 @@ class Registry:
                 if model.get("adapter_base"):
                     raise ServiceError("invalid_recipe", "A fresh LoRA adapter requires a base checkpoint.")
                 settings["lora"] = lora
+            quantization = _recipe_quantization(recipe)
+            if quantization is not None:
+                settings["quantization"] = quantization
             settings.update(
                 batch_size=_bounded_int(recipe.get("batch_size", 1), "batch_size", 1,
                                         self.limits["max_batch_size"]),
