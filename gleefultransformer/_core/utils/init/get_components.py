@@ -1,3 +1,5 @@
+from functools import cache
+from importlib.resources import files
 from typing import Optional, Union
 
 import torch
@@ -14,6 +16,20 @@ from transformers.models.auto.tokenization_auto import get_tokenizer_config
 from gleefultransformer._core.exceptions import GleefulLoadModelError, GleefulLoadTokenizerError
 
 
+@cache
+def get_inkling_base_template() -> str:
+    return files(__package__).joinpath("inkling_base.jinja").read_text(encoding="utf-8").removesuffix("\n")
+
+
+def is_inkling2_loop_config(config: PretrainedConfig | None) -> bool:
+    return getattr(config, "model_type", None) in {"inkling2_loop", "inkling2_loop_text"}
+
+
+def apply_model_chat_template(tokenizer: PreTrainedTokenizerBase, config: PretrainedConfig | None) -> None:
+    if not getattr(tokenizer, "chat_template", None) and is_inkling2_loop_config(config):
+        tokenizer.chat_template = get_inkling_base_template()
+
+
 def _get_torch_dtype(torch_dtype: str) -> Union[torch.dtype, str]:
     if torch_dtype == "auto":
         return "auto"
@@ -27,6 +43,10 @@ def _get_torch_dtype(torch_dtype: str) -> Union[torch.dtype, str]:
         raise ValueError(
             f"Invalid torch_dtype {torch_dtype}. Provide one of auto, fp32, fp16, or bf16."
         )
+
+
+def is_inkling2_loop_checkpoint(config: PretrainedConfig) -> bool:
+    return config.model_type == "inkling2_loop"
 
 
 def get_model(
@@ -45,6 +65,14 @@ def get_model(
             config = AutoConfig.from_pretrained(
                 model_name_path, trust_remote_code=trust_remote_code
             )
+        if is_inkling2_loop_checkpoint(config):
+            # Load the language tower and let Transformers convert the published expert weights.
+            text_config = config.get_text_config()
+            eos_token_id = getattr(config, "eos_token_id", None)
+            if eos_token_id is not None:
+                text_config.eos_token_id = eos_token_id
+            config = text_config
+            precision = "auto"
         torch_dtype = _get_torch_dtype(precision)
 
         model = AutoModelForCausalLM.from_pretrained(
@@ -55,6 +83,13 @@ def get_model(
             **model_kwargs,
         )
 
+        if (
+            config.model_type == "nanbeige"
+            and not config.tie_word_embeddings
+            and isinstance(getattr(model, "_tied_weights_keys", None), list)
+        ):
+            # Recent Transformers expects a mapping when saving tied-weight metadata.
+            model._tied_weights_keys = {}
         return model
 
     except Exception as e:

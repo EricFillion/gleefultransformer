@@ -32,6 +32,7 @@ LIMITS = {
     "max_sequence_tokens": (8192, 32_768),
     "max_steps": (10_000, 100_000),
     "max_batch_size": (32, 256),
+    "reply_timeout_seconds": (30, 120),
     "max_gradient_accumulation_steps": (32, 256),
     "max_model_bytes": (128 * _GIB, 256 * _GIB),
     "max_model_files": (2048, 8192),
@@ -184,16 +185,43 @@ def tokenizer_digest(tokenizer):
     return hashlib.sha256(_json_bytes(options)).hexdigest()
 
 
+def check_model_code_references(path):
+    """Keep Transformers auto-class references inside the opted-in snapshot."""
+    from transformers import PretrainedConfig
+
+    path = Path(path)
+    for filename in ("config.json", "tokenizer_config.json"):
+        config_path = path / filename
+        if not config_path.is_file():
+            continue
+        try:
+            if filename == "config.json":
+                # Resolve version-selected configs the same way as AutoConfig, without importing code.
+                config, _ = PretrainedConfig.get_config_dict(path, local_files_only=True)
+            else:
+                config = json.loads(config_path.read_text(encoding="utf-8"))
+            references = (config.get("auto_map") or {}).values()
+        except (AttributeError, OSError, ValueError) as exc:
+            raise ServiceError("invalid_model", "The checkpoint has invalid custom-code metadata.") from exc
+        for value in references:
+            names = value if isinstance(value, list) else [value]
+            if any(isinstance(name, str) and "--" in name for name in names):
+                raise ServiceError("invalid_model", "Trusted models must reference code in their local snapshot.")
+
+
 @lru_cache(maxsize=4)
-def _load_tokenizer(path, snapshot_digest):
+def _load_tokenizer(path, snapshot_digest, trust_remote_code=False):
     from transformers import AutoConfig
 
     from gleefultransformer._core.exceptions import GleefulLoadTokenizerError
-    from gleefultransformer._core.utils.init.get_components import get_tokenizer
+    from gleefultransformer._core.utils.init.get_components import apply_model_chat_template, get_tokenizer
 
+    if trust_remote_code:
+        check_model_code_references(path)
     try:
-        config = AutoConfig.from_pretrained(path, local_files_only=True, trust_remote_code=False)
-        tokenizer = get_tokenizer(path, None, trust_remote_code=False, local_files_only=True)
+        config = AutoConfig.from_pretrained(path, local_files_only=True, trust_remote_code=trust_remote_code)
+        tokenizer = get_tokenizer(path, None, trust_remote_code=trust_remote_code, local_files_only=True)
+        apply_model_chat_template(tokenizer, config)
         if not tokenizer.get_chat_template():
             raise ValueError("no chat template")
     except (OSError, ValueError, TypeError, ImportError, TemplateError, GleefulLoadTokenizerError) as exc:
@@ -250,7 +278,7 @@ class Registry:
             if not isinstance(record, dict):
                 raise ServiceError("invalid_registry", f"Every {kind} record must be an object.")
             required = {"id", "path", "revision"} if kind == "model" else {"id", "path"}
-            optional = {"operations"} if kind == "model" else {"role"}
+            optional = {"operations", "trust_remote_code"} if kind == "model" else {"role"}
             if required - record.keys() or record.keys() - (required | optional):
                 raise ServiceError("invalid_registry", f"Invalid fields in a {kind} record.")
             asset_id = record["id"]
@@ -263,6 +291,8 @@ class Registry:
                 revision = record["revision"]
                 if not isinstance(revision, str) or not revision.strip() or len(revision) > 256:
                     raise ServiceError("invalid_registry", "Model revision must be a nonempty pin label.")
+                if "trust_remote_code" in record and type(record["trust_remote_code"]) is not bool:
+                    raise ServiceError("invalid_registry", "Model trust_remote_code must be a boolean.")
                 operations = record.get("operations", list(_MODEL_OPERATIONS))
                 if (not isinstance(operations, list) or not operations
                         or not all(isinstance(op, str) and op in _MODEL_OPERATIONS for op in operations)):
@@ -302,7 +332,9 @@ class Registry:
                               max_bytes=self.limits["max_model_bytes"], max_files=self.limits["max_model_files"])
         if record.get("sha256", actual) != actual:
             raise ServiceError("asset_changed", "The model snapshot changed after it was recorded.")
-        _, context_limit, tokenizer_sha = _load_tokenizer(record["path"], actual)
+        _, context_limit, tokenizer_sha = _load_tokenizer(
+            record["path"], actual, record.get("trust_remote_code") is True,
+        )
         return {
             **record, "sha256": actual, "tokenizer_sha256": tokenizer_sha,
             "tokenizer_revision": f"sha256:{tokenizer_sha}", "max_sequence_tokens": context_limit,
@@ -324,7 +356,9 @@ class Registry:
     def _check_pinned_dataset(self, dataset, model, sequence_cap, require_assistant, *,
                               detailed=False, prompts=None, check_cancel=None):
         cap = self._sequence_cap(model, sequence_cap)
-        tokenizer, _, _ = _load_tokenizer(model["path"], model["sha256"])
+        tokenizer, _, _ = _load_tokenizer(
+            model["path"], model["sha256"], model.get("trust_remote_code") is True,
+        )
         data_sha = hashlib.sha256()
         count = byte_count = total = longest = too_long = 0
         shortest = None

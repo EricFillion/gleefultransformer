@@ -11,6 +11,7 @@ from huggingface_hub import HfApi
 from tqdm.auto import tqdm
 from transformers import (
     BitsAndBytesConfig,
+    DataCollatorForSeq2Seq,
     PreTrainedModel,
     PreTrainedTokenizerBase,
     PrinterCallback,
@@ -70,6 +71,11 @@ from gleefultransformer._core.utils import (
     tok_dir_to_dataset,
     write_details_file,
 )
+from gleefultransformer._core.utils.init.get_components import (
+    apply_model_chat_template,
+    get_inkling_base_template,
+    is_inkling2_loop_config,
+)
 from gleefultransformer._core.utils.train.get_tok_data import TokenizedDataset
 from gleefultransformer._core.validator import EvalValidator, TrainValidator
 
@@ -116,6 +122,7 @@ class GleefulChat:
         self.logger.info("Using device: %s", self.device)
 
     def _validate_chat_template(self):
+        apply_model_chat_template(self.tokenizer, self.config)
         if not getattr(self.tokenizer, "chat_template", None):
             raise ValueError("The tokenizer must include a chat template.")
 
@@ -379,8 +386,11 @@ class GleefulChat:
         elif self.model is None:
             raise GleefulResumeError("A distributed resume needs the original chat model.")
 
-        if training_args.fp16:
-            # AMP must unscale gradients from FP32 trainable parameters.
+        inkling_adapter = (
+            self.config.model_type == "inkling2_loop_text" and getattr(self.model, "peft_config", None)
+        )
+        if training_args.fp16 or (inkling_adapter and not training_args.bf16):
+            # Keep the frozen Inkling experts in their loaded dtype. AMP also needs FP32 trainable parameters.
             with torch.no_grad():
                 for parameter in self.model.parameters():
                     if parameter.requires_grad and parameter.dtype in (torch.float16, torch.bfloat16):
@@ -389,9 +399,12 @@ class GleefulChat:
             self.model.float()
 
     def _make_trainer(self, training_args, **kwargs):
+        data_collator = default_data_collator
+        if is_inkling2_loop_config(self.config):
+            data_collator = DataCollatorForSeq2Seq(tokenizer=self.tokenizer)
         trainer = GleefulTrainer(
             model=self.model, args=training_args, processing_class=self.tokenizer,
-            data_collator=default_data_collator, **kwargs,
+            data_collator=data_collator, **kwargs,
         )
         trainer.remove_callback(PrinterCallback)
         return trainer
@@ -443,6 +456,11 @@ class GleefulChat:
             raise ValueError("bs and shards must be positive, and procs must be at least -1.")
 
         file_infos = resolve_input_files(os.fspath(path))
+        max_len = get_max_in_len(args.max_len, self.tokenizer)
+        use_batch_padding = args.max_len < 1 and (
+            is_inkling2_loop_config(self.config)
+            or (self.config is None and self.tokenizer.chat_template == get_inkling_base_template())
+        )
 
         output_paths, output_files = prepare_output_locations(out_dir, args.shards)
         num_cases = 0
@@ -463,9 +481,10 @@ class GleefulChat:
                     tokenized = tokenize_chat_template(
                         tokenizer=self.tokenizer,
                         dataset=dataset,
-                        max_len=get_max_in_len(args.max_len, self.tokenizer),
+                        max_len=max_len,
                         bs=args.bs,
                         procs=procs,
+                        pad_to_max_length=not use_batch_padding,
                     )
                     save_json_tok_data(
                         tokenized, output_files, args.shards, self._format_tokenized_example

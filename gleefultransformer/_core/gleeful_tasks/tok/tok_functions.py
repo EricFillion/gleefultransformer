@@ -23,6 +23,8 @@ def tokenize_chat_template(
     max_len: int,
     bs: int,
     procs: int = 1,
+    *,
+    pad_to_max_length: bool = True,
 ):
 
     def tokenize_fn(example):
@@ -33,7 +35,7 @@ def tokenize_chat_template(
                 tokenize=True,
                 add_generation_prompt=False,
                 max_length=max_len,
-                padding="max_length",
+                padding="max_length" if pad_to_max_length else False,
                 return_dict=True,
                 truncation=True,
             )

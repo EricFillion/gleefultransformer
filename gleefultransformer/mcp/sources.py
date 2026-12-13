@@ -82,6 +82,8 @@ def _download(workspace, source, kind, revision, files, destination, sizes):
 def _add_entry(document, section, entry):
     for current in document.setdefault(section, []):
         if current["id"] == entry["id"]:
+            if section == "models" and current.get("trust_remote_code") is True:
+                raise ServiceError("invalid_recipe", "Use the registered model ID without model_source for a trusted model.")
             if any(current.get(key) != value for key, value in entry.items()):
                 raise ServiceError("invalid_recipe", f"Registry ID {entry['id']} already refers to a different input.")
             return
